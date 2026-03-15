@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Environment / tooling
+.venv/
+venv/
+.env
+.ipynb_checkpoints/
+
+# Large artifacts (do not version)
+cache/
+checkpoints/
+outputs/
+logs/
+models/
+
+# Local datasets / generated arrays / media
+data/BloodDraw/
+data/BloodAnalysis/
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.mp4
+*.avi
+*.mov
+
+# Misc temp files
+*.tmp
+*.log

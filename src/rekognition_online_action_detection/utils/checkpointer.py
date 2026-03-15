@@ -3,6 +3,7 @@
 
 __all__ = ['setup_checkpointer']
 
+import os
 import os.path as osp
 
 import torch
@@ -20,19 +21,27 @@ class Checkpointer(object):
             raise RuntimeError('Cannot find checkpoint {}'.format(cfg.MODEL.CHECKPOINT))
 
         self.output_dir = cfg.OUTPUT_DIR
+        os.makedirs(self.output_dir, exist_ok=True)
 
     def load(self, model, optimizer=None):
         if self.checkpoint is not None:
             model.load_state_dict(self.checkpoint['model_state_dict'])
-            if optimizer is not None:
+            if optimizer is not None and 'optimizer_state_dict' in self.checkpoint:
                 optimizer.load_state_dict(self.checkpoint['optimizer_state_dict'])
 
-    def save(self, epoch, model, optimizer):
-        torch.save({
+    def save(self, epoch, model, optimizer, filename=None, extra_state=None):
+        state = {
             'epoch': epoch,
             'model_state_dict': model.module.state_dict() if torch.cuda.device_count() > 1 else model.state_dict(),
             #'optimizer_state_dict': optimizer.state_dict(),
-        }, osp.join(self.output_dir, 'epoch-{}.pth'.format(epoch)))
+        }
+        if extra_state:
+            state.update(extra_state)
+        if filename is None:
+            filename = 'epoch-{}.pth'.format(epoch)
+        save_path = osp.join(self.output_dir, filename)
+        torch.save(state, save_path)
+        return save_path
 
     def _load_checkpoint(self, checkpoint):
         if checkpoint is not None and osp.isfile(checkpoint):

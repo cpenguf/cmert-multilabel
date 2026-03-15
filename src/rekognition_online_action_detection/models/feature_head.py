@@ -3,6 +3,8 @@
 
 __all__ = ['build_feature_head']
 
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 
@@ -25,7 +27,63 @@ FEATURE_SIZES = {
     'vitg14_rgb_fps24_len6_pos4_stride6_h448_w448': 1536,
     'vitg14_rgb_fps24_len6_pos4_stride6_h448_w448_half': 1536,
     'vitg14_rgb_fps24_len6_pos4_stride6_h224_w224_half_crop': 1536,
+    # BloodDraw custom feature aliases
+    'rgb_blooddraw_vision_1024': 1024,
+    'flow_blooddraw_vision_1024': 1024,
+    'rgb_blooddraw_siglip2': 1152,
+    'flow_blooddraw_siglip2': 1152,
+    'rgb_blooddraw_rvm_s': 384,
+    'flow_blooddraw_rvm_s': 384,
+    'rgb_blooddraw_rvm_b': 768,
+    'flow_blooddraw_rvm_b': 768,
+    'rgb_blooddraw_rvm_l': 1024,
+    'flow_blooddraw_rvm_l': 1024,
+    'rgb_blooddraw_rvm_h': 1280,
+    'flow_blooddraw_rvm_h': 1280,
+    'rgb_blooddraw_vision_1536': 1536,
+    'flow_blooddraw_vision_1536': 1536,
+    'rgb_blooddraw_vision_2048': 2048,
+    'flow_blooddraw_vision_2048': 2048,
 }
+
+def _infer_feature_size_from_directory(cfg, feature_name: str):
+    feature_path = Path(str(feature_name))
+    if not feature_path.is_absolute():
+        feature_path = Path(str(cfg.DATA.DATA_ROOT)) / feature_path
+
+    if not feature_path.exists() or not feature_path.is_dir():
+        return None
+
+    sample = None
+    for p in feature_path.glob('*.npy'):
+        sample = p
+        break
+    if sample is None:
+        return None
+
+    import numpy as np
+
+    arr = np.load(sample, mmap_mode='r')
+    if arr.ndim < 2:
+        return None
+    return int(arr.shape[-1])
+
+
+def _resolve_feature_size(feature_name: str, cfg=None) -> int:
+    # Support either alias keys (e.g., rgb_blooddraw_siglip2) or
+    # nested dataset paths (e.g., features/siglip2/<model>/rgb_blooddraw_siglip2).
+    if feature_name in FEATURE_SIZES:
+        return FEATURE_SIZES[feature_name]
+    tail = str(feature_name).replace('\\', '/').rstrip('/').split('/')[-1]
+    if tail in FEATURE_SIZES:
+        return FEATURE_SIZES[tail]
+    if cfg is not None:
+        inferred = _infer_feature_size_from_directory(cfg, feature_name)
+        if inferred is not None:
+            FEATURE_SIZES[feature_name] = inferred
+            FEATURE_SIZES[tail] = inferred
+            return inferred
+    raise KeyError(f'Unknown feature spec: {feature_name}')
 
 
 @FEATURE_HEADS.register('THUMOS_TESTRA')
@@ -45,20 +103,20 @@ class BaseFeatureHead(nn.Module):
             raise RuntimeError('Unknown modality of {}'.format(cfg.INPUT.MODALITY))
 
         if self.with_visual and self.with_motion and self.with_object:
-            visual_size = FEATURE_SIZES[cfg.INPUT.VISUAL_FEATURE]
-            motion_size = FEATURE_SIZES[cfg.INPUT.MOTION_FEATURE]
-            object_size = FEATURE_SIZES[cfg.INPUT.OBJECT_FEATURE]
+            visual_size = _resolve_feature_size(cfg.INPUT.VISUAL_FEATURE, cfg)
+            motion_size = _resolve_feature_size(cfg.INPUT.MOTION_FEATURE, cfg)
+            object_size = _resolve_feature_size(cfg.INPUT.OBJECT_FEATURE, cfg)
             fusion_size = visual_size + motion_size + object_size
         elif self.with_visual and self.with_motion:
-            visual_size = FEATURE_SIZES[cfg.INPUT.VISUAL_FEATURE]
-            motion_size = FEATURE_SIZES[cfg.INPUT.MOTION_FEATURE]
+            visual_size = _resolve_feature_size(cfg.INPUT.VISUAL_FEATURE, cfg)
+            motion_size = _resolve_feature_size(cfg.INPUT.MOTION_FEATURE, cfg)
             fusion_size = visual_size + motion_size
         elif self.with_visual:
-            fusion_size = FEATURE_SIZES[cfg.INPUT.VISUAL_FEATURE]
+            fusion_size = _resolve_feature_size(cfg.INPUT.VISUAL_FEATURE, cfg)
         elif self.with_motion:
-            fusion_size = FEATURE_SIZES[cfg.INPUT.MOTION_FEATURE]
+            fusion_size = _resolve_feature_size(cfg.INPUT.MOTION_FEATURE, cfg)
         elif self.with_object:
-            fusion_size = FEATURE_SIZES[cfg.INPUT.OBJECT_FEATURE]
+            fusion_size = _resolve_feature_size(cfg.INPUT.OBJECT_FEATURE, cfg)
 
         self.d_model = fusion_size
 
@@ -96,6 +154,8 @@ class BaseFeatureHead(nn.Module):
 @FEATURE_HEADS.register('THUMOS')
 @FEATURE_HEADS.register('EK100')
 @FEATURE_HEADS.register('CrossTask')
+@FEATURE_HEADS.register('BloodDraw')
+@FEATURE_HEADS.register('BloodAnalysis')
 class BaseFeatureHead_mat(nn.Module):
 
     def __init__(self, cfg):
@@ -112,13 +172,15 @@ class BaseFeatureHead_mat(nn.Module):
             raise RuntimeError('Unknown modality of {}'.format(cfg.INPUT.MODALITY))
 
         if self.with_visual and self.with_motion:
-            visual_size = FEATURE_SIZES[cfg.INPUT.VISUAL_FEATURE]
-            motion_size = FEATURE_SIZES[cfg.INPUT.MOTION_FEATURE]
+            visual_size = _resolve_feature_size(cfg.INPUT.VISUAL_FEATURE, cfg)
+            motion_size = _resolve_feature_size(cfg.INPUT.MOTION_FEATURE, cfg)
             fusion_size = visual_size + motion_size
         elif self.with_visual:
-            fusion_size = FEATURE_SIZES[cfg.INPUT.VISUAL_FEATURE]
+            visual_size = _resolve_feature_size(cfg.INPUT.VISUAL_FEATURE, cfg)
+            fusion_size = visual_size
         elif self.with_motion:
-            fusion_size = FEATURE_SIZES[cfg.INPUT.MOTION_FEATURE]
+            motion_size = _resolve_feature_size(cfg.INPUT.MOTION_FEATURE, cfg)
+            fusion_size = motion_size
 
         self.d_model = fusion_size
 

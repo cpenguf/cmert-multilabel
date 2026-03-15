@@ -19,6 +19,10 @@ _C.SEED = 0
 _C.MODEL = CN()
 _C.MODEL.MODEL_NAME = ''
 _C.MODEL.CHECKPOINT = ''
+_C.MODEL.MULTI_LABEL = False
+_C.MODEL.MULTI_LABEL_THRESHOLD = 0.5
+_C.MODEL.MULTI_LABEL_SEGMENT_IOU = 0.5
+_C.MODEL.MULTI_LABEL_INCLUDE_BG = False
 
 # ---------------------------------------------------------------------------- #
 # Feature Head
@@ -103,6 +107,16 @@ _C.INPUT.VISUAL_FEATURE = 'rgb_anet_resnet50'
 _C.INPUT.MOTION_FEATURE = 'flow_anet_resnet50'
 _C.INPUT.OBJECT_FEATURE = 'flow_anet_resnet50'
 _C.INPUT.TARGET_PERFRAME = 'target_perframe'
+# Optional suffix appended to session ids when loading feature files.
+# Example: FEATURE_FILE_SUFFIX='__pro1' loads <session>__pro1.npy.
+_C.INPUT.FEATURE_FILE_SUFFIX = ''
+# Optional split-specific overrides. If unset, FEATURE_FILE_SUFFIX is used.
+_C.INPUT.FEATURE_FILE_SUFFIX_TRAIN = ''
+_C.INPUT.FEATURE_FILE_SUFFIX_VAL = ''
+_C.INPUT.FEATURE_FILE_SUFFIX_TEST = ''
+# Optional train-only multi-view suffix list.
+# Example: ['__pro1', '__pro3'] duplicates train samples across two views.
+_C.INPUT.TRAIN_FEATURE_FILE_SUFFIXES = []
 
 # ---------------------------------------------------------------------------- #
 # Data Loader
@@ -144,11 +158,17 @@ _C.SOLVER.SCHEDULER.WARMUP_METHOD = 'linear'
 # ---------------------------------------------------------------------------- #
 _C.SOLVER.PHASES = ['train', 'test']
 _C.SOLVER.SAVE_EVERY = 1
+_C.SOLVER.SAVE_BEST_ONLY = False
+_C.SOLVER.BEST_METRIC = 'auto'
+_C.SOLVER.BEST_MODE = 'auto'
+_C.SOLVER.BEST_START_EPOCH = 1
+_C.SOLVER.BEST_FILENAME = 'best.pth'
 
 # ---------------------------------------------------------------------------- #
 # Output
 # ---------------------------------------------------------------------------- #
 _C.OUTPUT_DIR = 'checkpoints'
+_C.OUTPUT_USE_CONFIG_PATH = True
 _C.SESSION = ''
 
 # ---------------------------------------------------------------------------- #

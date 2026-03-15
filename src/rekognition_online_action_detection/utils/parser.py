@@ -60,9 +60,23 @@ def assert_and_infer_cfg(cfg, args):
         cfg.DATA.TEST_SESSION_SET.remove('video_test_0001496')
 
     # Input assertions
-    assert cfg.INPUT.MODALITY in ['visual', 'motion', 'twostream']
+    assert cfg.INPUT.MODALITY in ['visual', 'motion', 'twostream', 'visual+motion']
     if cfg.INPUT.MODALITY == 'twostream':
         cfg.INPUT.MODALITY = 'visual+motion'
+
+    # Multi-label training must use BCE on multi-hot targets.
+    if cfg.MODEL.MULTI_LABEL:
+        if not cfg.MODEL.CRITERIONS or len(cfg.MODEL.CRITERIONS[0]) == 0:
+            raise ValueError(
+                'MODEL.MULTI_LABEL=True requires MODEL.CRITERIONS to be set, '
+                "with first criterion as ['BCE', {...}]"
+            )
+        first_criterion = str(cfg.MODEL.CRITERIONS[0][0]).upper()
+        if first_criterion != 'BCE':
+            raise ValueError(
+                'MODEL.MULTI_LABEL=True requires BCE loss. '
+                f"Got first criterion: {cfg.MODEL.CRITERIONS[0][0]}"
+            )
 
     # Infer memory
     cfg.MODEL.LSTR.LONG_MEMORY_LENGTH = cfg.MODEL.LSTR.LONG_MEMORY_SECONDS * cfg.DATA.FPS
@@ -84,8 +98,9 @@ def assert_and_infer_cfg(cfg, args):
 
 
     # Infer output dir
-    config_name = osp.splitext(args.config_file)[0].split('/')[1:]
-    cfg.OUTPUT_DIR = osp.join(cfg.OUTPUT_DIR, *config_name)
+    if cfg.OUTPUT_USE_CONFIG_PATH:
+        config_name = osp.splitext(args.config_file)[0].split('/')[1:]
+        cfg.OUTPUT_DIR = osp.join(cfg.OUTPUT_DIR, *config_name)
     if cfg.SESSION:
         cfg.OUTPUT_DIR = osp.join(cfg.OUTPUT_DIR, cfg.SESSION)
 

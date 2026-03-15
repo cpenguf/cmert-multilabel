@@ -14,17 +14,86 @@ from .datasets import DATA_LAYERS as registry
 #from rekognition_online_action_detection.utils.ek_utils import (action_to_noun_map, action_to_verb_map)
 
 
+def _sanitize_feature_block(features: np.ndarray) -> np.ndarray:
+    """Replace NaN/Inf values in feature slices to keep training/eval numerically stable."""
+    if np.isfinite(features).all():
+        return features
+    return np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _session_feature_filename(session: str, suffix: str) -> str:
+    clean_suffix = str(suffix or '').strip()
+    if clean_suffix.endswith('.npy'):
+        clean_suffix = clean_suffix[:-4]
+    return f'{session}{clean_suffix}.npy'
+
+
+def _normalize_feature_suffix(suffix: str) -> str:
+    clean_suffix = str(suffix or '').strip()
+    if clean_suffix.endswith('.npy'):
+        clean_suffix = clean_suffix[:-4]
+    return clean_suffix
+
+
+def _phase_feature_suffix(cfg, phase: str) -> str:
+    default_suffix = _normalize_feature_suffix(getattr(cfg.INPUT, 'FEATURE_FILE_SUFFIX', ''))
+    key = f'FEATURE_FILE_SUFFIX_{str(phase).upper()}'
+    phase_suffix = _normalize_feature_suffix(getattr(cfg.INPUT, key, ''))
+    return phase_suffix if phase_suffix else default_suffix
+
+
+def _train_feature_suffixes(cfg) -> list:
+    raw = getattr(cfg.INPUT, 'TRAIN_FEATURE_FILE_SUFFIXES', [])
+    if isinstance(raw, (list, tuple)):
+        suffixes = [_normalize_feature_suffix(x) for x in raw if str(x).strip()]
+    elif raw is None:
+        suffixes = []
+    else:
+        suffix = _normalize_feature_suffix(raw)
+        suffixes = [suffix] if suffix else []
+
+    if not suffixes:
+        train_suffix = _normalize_feature_suffix(getattr(cfg.INPUT, 'FEATURE_FILE_SUFFIX_TRAIN', ''))
+        if train_suffix:
+            suffixes = [train_suffix]
+
+    if not suffixes:
+        suffixes = [_phase_feature_suffix(cfg, 'train')]
+
+    # Deduplicate while keeping order
+    unique = []
+    seen = set()
+    for s in suffixes:
+        if s in seen:
+            continue
+        seen.add(s)
+        unique.append(s)
+    return unique
+
+
 @registry.register('THUMOS')
 @registry.register('CrossTask')
+@registry.register('BloodDraw')
+@registry.register('BloodAnalysis')
 class CMeRTBatchDataLayer(data.Dataset):
     # work feature, (det,ant_target, fut_target) where fut_target is from work_start
     def __init__(self, cfg, phase='train'):
         self.cfg = cfg
+        self.phase = phase
         self.data_name = cfg.DATA.DATA_NAME
         self.data_root = cfg.DATA.DATA_ROOT
+        self.modality = cfg.INPUT.MODALITY
+        if self.modality == 'twostream':
+            self.modality = 'visual+motion'
+        self.with_visual = 'visual' in self.modality
+        self.with_motion = 'motion' in self.modality
+        if not (self.with_visual or self.with_motion):
+            raise RuntimeError(f'Unknown modality: {cfg.INPUT.MODALITY}')
         self.visual_feature = cfg.INPUT.VISUAL_FEATURE
         self.motion_feature = cfg.INPUT.MOTION_FEATURE
         self.target_perframe = cfg.INPUT.TARGET_PERFRAME
+        self.feature_file_suffix = _phase_feature_suffix(cfg, phase)
+        self.train_feature_file_suffixes = _train_feature_suffixes(cfg) if phase == 'train' else [self.feature_file_suffix]
         self.sessions = getattr(cfg.DATA, phase.upper() + '_SESSION_SET')
         self.long_memory_length = cfg.MODEL.LSTR.LONG_MEMORY_LENGTH
         self.long_memory_sample_rate = cfg.MODEL.LSTR.LONG_MEMORY_SAMPLE_RATE
@@ -52,14 +121,19 @@ class CMeRTBatchDataLayer(data.Dataset):
 
     def _init_dataset(self):
         self.inputs = []
-        if self.data_name.startswith('THUMOS') or self.data_name.startswith('CrossTask'):
+        train_suffixes = self.train_feature_file_suffixes if self.training else [self.feature_file_suffix]
+        if (self.data_name.startswith('THUMOS')
+                or self.data_name.startswith('CrossTask')
+                or self.data_name.startswith('BloodDraw')
+                or self.data_name.startswith('BloodAnalysis')):
             for session in self.sessions:
                 target = np.load(osp.join(self.data_root, self.target_perframe, session + '.npy'))
                 seed = np.random.randint(self.work_memory_length) if self.training else 0
-                for work_start, ant_end in zip(range(seed, target.shape[0], self.work_memory_length),
-                                               range(seed + self.work_memory_length + self.anticipation_length,
-                                                     target.shape[0] - self.anticipation_length, self.work_memory_length)):
-                    self.inputs.append([session, work_start, ant_end, target, None, ])
+                for feature_file_suffix in train_suffixes:
+                    for work_start, ant_end in zip(range(seed, target.shape[0], self.work_memory_length),
+                                                   range(seed + self.work_memory_length + self.anticipation_length,
+                                                         target.shape[0] - self.anticipation_length, self.work_memory_length)):
+                        self.inputs.append([session, feature_file_suffix, work_start, ant_end, target, None, ])
 
     def segment_sampler(self, start, end, num_samples):
         indices = np.linspace(start, end, num_samples)
@@ -82,10 +156,30 @@ class CMeRTBatchDataLayer(data.Dataset):
         assert num_samples == indices.shape[0], f"{indices.shape}"
         return np.sort(indices).astype(np.int32)
 
+    def _load_stream_inputs(self, session, feature_file_suffix=''):
+        suffix = self.feature_file_suffix if feature_file_suffix is None else feature_file_suffix
+        session_feature_file = _session_feature_filename(session, suffix)
+        visual_inputs = None
+        motion_inputs = None
+        if self.with_visual:
+            visual_inputs = np.load(
+                osp.join(self.data_root, self.visual_feature, session_feature_file),
+                mmap_mode='r')
+        if self.with_motion:
+            motion_inputs = np.load(
+                osp.join(self.data_root, self.motion_feature, session_feature_file),
+                mmap_mode='r')
+        # Keep the model call signature stable for single-stream runs by reusing
+        # the available stream as a placeholder for the unused one.
+        if visual_inputs is None:
+            visual_inputs = motion_inputs
+        if motion_inputs is None:
+            motion_inputs = visual_inputs
+        return visual_inputs, motion_inputs
+
     def __getitem__(self, index):
-        (session, work_start, ant_end, target, segments_before) = self.inputs[index]
-        visual_inputs = np.load(osp.join(self.data_root, self.visual_feature, session + '.npy'), mmap_mode='r')
-        motion_inputs = np.load(osp.join(self.data_root, self.motion_feature, session + '.npy'), mmap_mode='r')
+        (session, feature_file_suffix, work_start, ant_end, target, segments_before) = self.inputs[index]
+        visual_inputs, motion_inputs = self._load_stream_inputs(session, feature_file_suffix)
 
         # Get work memory
         work_end = ant_end - self.anticipation_length
@@ -148,6 +242,8 @@ class CMeRTBatchDataLayer(data.Dataset):
             fusion_motion_inputs = work_motion_inputs
 
         # Convert to tensor
+        fusion_visual_inputs = _sanitize_feature_block(fusion_visual_inputs)
+        fusion_motion_inputs = _sanitize_feature_block(fusion_motion_inputs)
         fusion_visual_inputs = torch.as_tensor(fusion_visual_inputs.astype(np.float32))
         fusion_motion_inputs = torch.as_tensor(fusion_motion_inputs.astype(np.float32))
         target = torch.as_tensor(target.astype(np.float32))
@@ -175,16 +271,27 @@ class CMeRTBatchDataLayer(data.Dataset):
 
 @registry.register('StreamInferenceTHUMOS')
 @registry.register('StreamInferenceCrossTask')
+@registry.register('StreamInferenceBloodDraw')
+@registry.register('StreamInferenceBloodAnalysis')
 class CMeRTStreamInferenceDataLayer(data.Dataset):
     # work feature, det_target, work_index
 
     def __init__(self, cfg, phase='test'):
         self.cfg = cfg
+        self.phase = phase
         self.data_root = cfg.DATA.DATA_ROOT
+        self.modality = cfg.INPUT.MODALITY
+        if self.modality == 'twostream':
+            self.modality = 'visual+motion'
+        self.with_visual = 'visual' in self.modality
+        self.with_motion = 'motion' in self.modality
+        if not (self.with_visual or self.with_motion):
+            raise RuntimeError(f'Unknown modality: {cfg.INPUT.MODALITY}')
         self.visual_feature = cfg.INPUT.VISUAL_FEATURE
         self.motion_feature = cfg.INPUT.MOTION_FEATURE
         self.object_feature = cfg.INPUT.OBJECT_FEATURE
         self.target_perframe = cfg.INPUT.TARGET_PERFRAME
+        self.feature_file_suffix = _phase_feature_suffix(cfg, phase)
         self.sessions = getattr(cfg.DATA, phase.upper() + '_SESSION_SET')
         self.long_memory_length = cfg.MODEL.LSTR.LONG_MEMORY_LENGTH
         self.long_memory_sample_rate = cfg.MODEL.LSTR.LONG_MEMORY_SAMPLE_RATE
@@ -232,12 +339,27 @@ class CMeRTStreamInferenceDataLayer(data.Dataset):
         assert num_samples == indices.shape[0], f"{indices.shape}"
         return np.sort(indices).astype(np.int32)
 
+    def _load_stream_inputs(self, session):
+        session_feature_file = _session_feature_filename(session, self.feature_file_suffix)
+        visual_inputs = None
+        motion_inputs = None
+        if self.with_visual:
+            visual_inputs = np.load(
+                osp.join(self.data_root, self.visual_feature, session_feature_file),
+                mmap_mode='r')
+        if self.with_motion:
+            motion_inputs = np.load(
+                osp.join(self.data_root, self.motion_feature, session_feature_file),
+                mmap_mode='r')
+        if visual_inputs is None:
+            visual_inputs = motion_inputs
+        if motion_inputs is None:
+            motion_inputs = visual_inputs
+        return visual_inputs, motion_inputs
+
     def __getitem__(self, index):
         session, work_start, work_end, target, num_frames = self.inputs[index]
-        visual_inputs = np.load(
-            osp.join(self.data_root, self.visual_feature, session + '.npy'), mmap_mode='r')
-        motion_inputs = np.load(
-            osp.join(self.data_root, self.motion_feature, session + '.npy'), mmap_mode='r')
+        visual_inputs, motion_inputs = self._load_stream_inputs(session)
 
 
         # Get work memory
@@ -287,6 +409,8 @@ class CMeRTStreamInferenceDataLayer(data.Dataset):
         future_target = None
 
         # Convert to tensor
+        fusion_visual_inputs = _sanitize_feature_block(fusion_visual_inputs)
+        fusion_motion_inputs = _sanitize_feature_block(fusion_motion_inputs)
         fusion_visual_inputs = torch.as_tensor(fusion_visual_inputs.astype(np.float32))
         fusion_motion_inputs = torch.as_tensor(fusion_motion_inputs.astype(np.float32))
         if future_target is not None:
@@ -306,6 +430,3 @@ class CMeRTStreamInferenceDataLayer(data.Dataset):
 
     def __len__(self):
         return len(self.inputs)
-
-
-

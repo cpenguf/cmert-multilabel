@@ -1,0 +1,65 @@
+DATA:
+  DATA_NAME: 'BloodDraw'
+  DATA_INFO: 'data/BloodDraw/data_info.blooddraw_multilabel_balanced.json'
+  DATA_ROOT: 'data/BloodDraw'
+INPUT:
+  MODALITY: 'visual'
+  # Structured feature paths are supported. Example:
+  # - data/BloodDraw/features/rvm/rvm-huge_pool-mean_patch/rgb_blooddraw_rvm_h/<session>.npy
+  # For RVM single-stream training, use only the RGB stream path below.
+  VISUAL_FEATURE: 'features/rvm/rvm-huge_pool-mean_patch/rgb_blooddraw_rvm_h'
+  MOTION_FEATURE: 'features/rvm/rvm-huge_pool-mean_patch/rgb_blooddraw_rvm_h'
+  OBJECT_FEATURE: 'features/rvm/rvm-huge_pool-mean_patch/rgb_blooddraw_rvm_h'
+  TARGET_PERFRAME: 'target_perframe'
+MODEL:
+  MODEL_NAME: 'CMeRT'
+  MULTI_LABEL: True
+  MULTI_LABEL_THRESHOLD: 0.5
+  MULTI_LABEL_SEGMENT_IOU: 0.5
+  MULTI_LABEL_INCLUDE_BG: False
+  FEATURE_HEAD:
+    LINEAR_ENABLED: True
+    LINEAR_OUT_FEATURES: 2048
+  LSTR:
+    NUM_HEADS: 8
+    DIM_FEEDFORWARD: 1024
+    DROPOUT: 0.1
+    ACTIVATION: 'relu'
+    LONG_MEMORY_SECONDS: 32
+    LONG_MEMORY_SAMPLE_RATE: 4
+    LONG_MEMORY_USE_PE: False
+    LONG_MEMORY_INCLUDE_WORK: False
+    WORK_MEMORY_SECONDS: 8
+    WORK_MEMORY_SAMPLE_RATE: 1
+    # Labels were generated at 4 FPS, keep model/data FPS aligned via data_info.json.
+    CONTEXT_SECONDS: 0.5
+    CONTEXT_MEMORY_SAMPLE_RATE: 1
+    FUTURE_SECONDS: 4
+    FUTURE_SAMPLE_RATE: 1
+    ANTICIPATION_SECONDS: 1
+    REFINE_TIMES: 1
+    ENC_MODULE: [[16, 2, True]]
+    DEC_MODULE: [-1, 2, True]
+    GEN_MODULE: [32, 2, True]
+    FUT_MODULE: [[16, 1, True],]
+  CRITERIONS: [['BCE', {}]]
+  PP_SIZE: 5
+DATA_LOADER:
+  BATCH_SIZE: 16
+  NUM_WORKERS: 8
+  PIN_MEMORY: True
+  TYPE: ''
+SOLVER:
+  NUM_EPOCHS: 16
+  OPTIMIZER: 'adam'
+  BASE_LR: 2e-04
+  WEIGHT_DECAY: 5e-05
+  SAVE_EVERY: 1
+  S1_W: 0.1
+  S2_W: 1.0
+  F_W: 0.5
+  SCHEDULER:
+    SCHEDULER_NAME: 'warmup_cosine'
+    WARMUP_FACTOR: 0.3
+    WARMUP_EPOCHS: 2.0
+    WARMUP_METHOD: 'linear'

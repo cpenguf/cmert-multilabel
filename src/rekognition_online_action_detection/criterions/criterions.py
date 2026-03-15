@@ -100,6 +100,37 @@ class MultipCrossEntropyEqualizedLoss(nn.Module):
             return output[bg_target != 1]
 
 
+@CRITERIONS.register('BCE')
+class BinaryCrossEntropyWithLogitsLoss(nn.Module):
+
+    def __init__(self, reduction='mean', ignore_index=-100):
+        super(BinaryCrossEntropyWithLogitsLoss, self).__init__()
+        self.reduction = reduction
+        self.ignore_index = ignore_index
+
+    def forward(self, input, target):
+        # Optionally ignore one class and samples tagged as that ignore class.
+        if isinstance(self.ignore_index, int) and self.ignore_index >= 0 and self.ignore_index < target.shape[-1]:
+            notice_index = [i for i in range(target.shape[-1]) if i != self.ignore_index]
+            valid = target[:, self.ignore_index] != 1
+            input = input[:, notice_index]
+            target = target[:, notice_index]
+        else:
+            valid = torch.ones(input.shape[0], dtype=torch.bool, device=input.device)
+
+        output = F.binary_cross_entropy_with_logits(input, target, reduction='none')
+        output = output.mean(dim=1)
+
+        if valid.sum().item() == 0:
+            return torch.mean(torch.zeros_like(output))
+        if self.reduction == 'mean':
+            return torch.mean(output[valid])
+        elif self.reduction == 'sum':
+            return torch.sum(output[valid])
+        else:
+            return output[valid]
+
+
 def build_criterion(cfg, device=None):
     criterion = {}
     for name, params in cfg.MODEL.CRITERIONS:

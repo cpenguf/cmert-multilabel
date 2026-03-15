@@ -1,0 +1,256 @@
+#!/bin/bash
+#SBATCH --job-name=cmert_fusion_eval
+#SBATCH --mail-type=NONE
+#SBATCH --mail-user=c.peng@ufl.edu
+#SBATCH --output=/orange/yonghui.wu/chengpeng/red/PARADIAM/CMeRT/logs/cmert_fusion_eval_%j.out
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=128gb
+#SBATCH --gres=gpu:1
+#SBATCH --time=24:00:00
+#SBATCH --partition=hpg-b200
+##SBATCH --exclude=c0900a-s5
+
+set -euo pipefail
+
+pwd; hostname; date
+
+# -------- User-configurable block --------
+REPO_ROOT="/orange/yonghui.wu/chengpeng/red/PARADIAM/CMeRT"
+CONTAINER="/orange/yonghui.wu/chengpeng/red/PARADIAM/demo/vllm-084"
+CONTAINER_PYTHON="/usr/bin/python3.12"
+EVAL_SCRIPT="${REPO_ROOT}/scripts/eval_cmert_with_gemma_fusion_metrics.py"
+CFG_FROM_LOG_SCRIPT="${REPO_ROOT}/scripts/extract_cmert_cfg_from_log.py"
+LOCAL_PYTHON="${LOCAL_PYTHON:-python3}"
+
+CONFIG_FILE="${CONFIG_FILE:-${REPO_ROOT}/configs/BloodDraw/cmert_dinov3_videomaev2_blooddraw_multilabel_1x.yaml}"
+CHECKPOINT="${CHECKPOINT:-${REPO_ROOT}/checkpoints/BloodDraw/enc-dinov3_vmaev2h_mod-twostream_lr-1e-4_bs-16_seed-0_lt-16sx1_st-4sx1_np-1p0sx1_ant-1s_nf-4sx1_fut-16/best.pth}"
+CHECKPOINT_LOG="${CHECKPOINT_LOG:-$(dirname "${CHECKPOINT}")/log.txt}"
+AUTO_CFG_FROM_CHECKPOINT_LOG="${AUTO_CFG_FROM_CHECKPOINT_LOG:-1}"
+AUTO_OVERRIDE_BATCH_AND_WORKERS="${AUTO_OVERRIDE_BATCH_AND_WORKERS:-1}"
+AUTO_OVERRIDE_INPUT_FEATURES="${AUTO_OVERRIDE_INPUT_FEATURES:-1}"
+AUTO_OVERRIDE_TEMPORAL="${AUTO_OVERRIDE_TEMPORAL:-1}"
+
+DATASET_ROOT="/orange/yonghui.wu/chengpeng/red/PARADIAM/data/Blood-Draw-Annotation-v0-8_2025_09-23-25/blood-draw-dataset"
+ANNOTATION_FILES="${DATASET_ROOT}/mayo-collect-01/annotations/annotations.json,${DATASET_ROOT}/mayo-collect-02/annotations/annotations.json,${DATASET_ROOT}/mayo-collect-03/annotations/annotations.json"
+VIDEO_URL_MAPS="${DATASET_ROOT}/mayo-collect-01/annotations/video_url_to_path.json,${DATASET_ROOT}/mayo-collect-02/annotations/video_url_to_path.json,${DATASET_ROOT}/mayo-collect-03/annotations/video_url_to_path.json"
+SESSION_INDEX_CSV="${REPO_ROOT}/data/BloodDraw/session_index.csv"
+VIDEO_ROOT="${DATASET_ROOT}"
+
+SPLIT_PHASE="test"   # test | train
+BATCH_SIZE="16"
+NUM_WORKERS="4"
+MAX_SESSIONS="0"     # 0 means evaluate all sessions in split
+SCORE_THRESHOLDS="${SCORE_THRESHOLDS:-0.3 0.4 0.5 0.6 0.7 0.8}"  # e.g. "0.3 0.5 0.7" or "0.3,0.5,0.7"
+TIME_THRESHOLD="1.0"
+MIN_RESTART_MARGIN="1.0"
+GT_TIME_OFFSET="0.5"
+SE_MODE="start"      # start | gt_end_model_start
+INCLUDE_BACKGROUND="0"
+ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL="${ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL:-0}"
+
+RUN_TAG="${RUN_TAG:-$(basename "$(dirname "${CHECKPOINT}")")_fusion_eval}"
+OUTPUT_BASE_DIR="${OUTPUT_BASE_DIR:-${REPO_ROOT}/outputs/cmert_fusion_eval}"
+
+# Cache root for all major caches during container execution.
+CACHE_ROOT="${REPO_ROOT}/cache"
+# ----------------------------------------
+
+mkdir -p "${REPO_ROOT}/logs" "${CACHE_ROOT}" "${OUTPUT_BASE_DIR}"
+cd "${REPO_ROOT}"
+
+if [[ ! -f "${EVAL_SCRIPT}" ]]; then
+  echo "Evaluation script not found: ${EVAL_SCRIPT}" >&2
+  exit 1
+fi
+if [[ ! -f "${CFG_FROM_LOG_SCRIPT}" ]]; then
+  echo "Cfg-from-log helper not found: ${CFG_FROM_LOG_SCRIPT}" >&2
+  exit 1
+fi
+if [[ ! -f "${CONFIG_FILE}" ]]; then
+  echo "Config not found: ${CONFIG_FILE}" >&2
+  exit 1
+fi
+if [[ ! -f "${CHECKPOINT}" ]]; then
+  echo "Checkpoint not found: ${CHECKPOINT}" >&2
+  exit 1
+fi
+if [[ ! -f "${SESSION_INDEX_CSV}" ]]; then
+  echo "Session index not found: ${SESSION_INDEX_CSV}" >&2
+  exit 1
+fi
+if [[ ! -d "${CONTAINER}" ]]; then
+  echo "Container not found: ${CONTAINER}" >&2
+  exit 1
+fi
+if [[ ! -d "${VIDEO_ROOT}" ]]; then
+  echo "Video root not found: ${VIDEO_ROOT}" >&2
+  exit 1
+fi
+if ! command -v "${LOCAL_PYTHON}" >/dev/null 2>&1; then
+  echo "Local python not found: ${LOCAL_PYTHON} (set LOCAL_PYTHON to a valid host python)" >&2
+  exit 1
+fi
+
+IFS=',' read -ra ANN_LIST <<< "${ANNOTATION_FILES}"
+for ann_path in "${ANN_LIST[@]}"; do
+  ann_trim="$(echo "${ann_path}" | xargs)"
+  if [[ -z "${ann_trim}" || ! -f "${ann_trim}" ]]; then
+    echo "Annotation file missing: ${ann_trim}" >&2
+    exit 1
+  fi
+done
+
+IFS=',' read -ra MAP_LIST <<< "${VIDEO_URL_MAPS}"
+for map_path in "${MAP_LIST[@]}"; do
+  map_trim="$(echo "${map_path}" | xargs)"
+  if [[ -z "${map_trim}" || ! -f "${map_trim}" ]]; then
+    echo "Video URL map missing: ${map_trim}" >&2
+    exit 1
+  fi
+done
+
+# Cache settings: force all major caches into CMeRT/cache
+export HF_HOME="${CACHE_ROOT}"
+export TRANSFORMERS_CACHE="${CACHE_ROOT}/transformers"
+export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/huggingface_hub"
+export HF_DATASETS_CACHE="${CACHE_ROOT}/datasets"
+export TORCH_HOME="${CACHE_ROOT}/torch"
+export XDG_CACHE_HOME="${CACHE_ROOT}/xdg"
+export PYTHONUNBUFFERED=1
+
+mkdir -p "${TRANSFORMERS_CACHE}" "${HUGGINGFACE_HUB_CACHE}" "${HF_DATASETS_CACHE}" "${TORCH_HOME}" "${XDG_CACHE_HOME}"
+
+export SINGULARITYENV_HF_HOME="${HF_HOME}"
+export SINGULARITYENV_TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE}"
+export SINGULARITYENV_HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE}"
+export SINGULARITYENV_HF_DATASETS_CACHE="${HF_DATASETS_CACHE}"
+export SINGULARITYENV_TORCH_HOME="${TORCH_HOME}"
+export SINGULARITYENV_XDG_CACHE_HOME="${XDG_CACHE_HOME}"
+export SINGULARITYENV_PYTHONUNBUFFERED=1
+
+# Avoid site-default CPU binding conflicts when launching a step via srun.
+export SLURM_CPU_BIND=none
+
+declare -A CKPT_CFG=()
+CFG_OPTS_FROM_LOG=()
+if [[ "${AUTO_CFG_FROM_CHECKPOINT_LOG}" == "1" ]]; then
+  if [[ -f "${CHECKPOINT_LOG}" ]]; then
+    while IFS='=' read -r key value; do
+      [[ -z "${key}" ]] && continue
+      CKPT_CFG["${key}"]="${value}"
+    done < <("${LOCAL_PYTHON}" "${CFG_FROM_LOG_SCRIPT}" --log-file "${CHECKPOINT_LOG}")
+
+    if [[ "${AUTO_OVERRIDE_BATCH_AND_WORKERS}" == "1" ]]; then
+      [[ -n "${CKPT_CFG[RUN_BATCH_SIZE]:-}" ]] && BATCH_SIZE="${CKPT_CFG[RUN_BATCH_SIZE]}"
+      [[ -n "${CKPT_CFG[RUN_NUM_WORKERS]:-}" ]] && NUM_WORKERS="${CKPT_CFG[RUN_NUM_WORKERS]}"
+    fi
+
+    if [[ "${AUTO_OVERRIDE_INPUT_FEATURES}" == "1" ]]; then
+      [[ -n "${CKPT_CFG[RUN_MODALITY]:-}" ]] && CFG_OPTS_FROM_LOG+=(INPUT.MODALITY "${CKPT_CFG[RUN_MODALITY]}")
+      [[ -n "${CKPT_CFG[RUN_VISUAL_FEATURE]:-}" ]] && CFG_OPTS_FROM_LOG+=(INPUT.VISUAL_FEATURE "${CKPT_CFG[RUN_VISUAL_FEATURE]}")
+      [[ -n "${CKPT_CFG[RUN_MOTION_FEATURE]:-}" ]] && CFG_OPTS_FROM_LOG+=(INPUT.MOTION_FEATURE "${CKPT_CFG[RUN_MOTION_FEATURE]}")
+      [[ -n "${CKPT_CFG[RUN_OBJECT_FEATURE]:-}" ]] && CFG_OPTS_FROM_LOG+=(INPUT.OBJECT_FEATURE "${CKPT_CFG[RUN_OBJECT_FEATURE]}")
+    fi
+
+    if [[ "${AUTO_OVERRIDE_TEMPORAL}" == "1" ]]; then
+      [[ -n "${CKPT_CFG[RUN_LONG_SECONDS]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.LONG_MEMORY_SECONDS "${CKPT_CFG[RUN_LONG_SECONDS]}")
+      [[ -n "${CKPT_CFG[RUN_LONG_SAMPLE_RATE]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.LONG_MEMORY_SAMPLE_RATE "${CKPT_CFG[RUN_LONG_SAMPLE_RATE]}")
+      [[ -n "${CKPT_CFG[RUN_WORK_SECONDS]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.WORK_MEMORY_SECONDS "${CKPT_CFG[RUN_WORK_SECONDS]}")
+      [[ -n "${CKPT_CFG[RUN_WORK_SAMPLE_RATE]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.WORK_MEMORY_SAMPLE_RATE "${CKPT_CFG[RUN_WORK_SAMPLE_RATE]}")
+      [[ -n "${CKPT_CFG[RUN_CONTEXT_SECONDS]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.CONTEXT_SECONDS "${CKPT_CFG[RUN_CONTEXT_SECONDS]}")
+      [[ -n "${CKPT_CFG[RUN_CONTEXT_SAMPLE_RATE]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.CONTEXT_MEMORY_SAMPLE_RATE "${CKPT_CFG[RUN_CONTEXT_SAMPLE_RATE]}")
+      [[ -n "${CKPT_CFG[RUN_ANTICIPATION_SECONDS]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.ANTICIPATION_SECONDS "${CKPT_CFG[RUN_ANTICIPATION_SECONDS]}")
+      [[ -n "${CKPT_CFG[RUN_FUTURE_SECONDS]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.FUTURE_SECONDS "${CKPT_CFG[RUN_FUTURE_SECONDS]}")
+      [[ -n "${CKPT_CFG[RUN_FUTURE_SAMPLE_RATE]:-}" ]] && CFG_OPTS_FROM_LOG+=(MODEL.LSTR.FUTURE_SAMPLE_RATE "${CKPT_CFG[RUN_FUTURE_SAMPLE_RATE]}")
+
+      RUN_FPS_FROM_LOG="${CKPT_CFG[RUN_FPS]:-}"
+      RUN_FUTURE_SECONDS_FROM_LOG="${CKPT_CFG[RUN_FUTURE_SECONDS]:-}"
+      RUN_FUTURE_SAMPLE_RATE_FROM_LOG="${CKPT_CFG[RUN_FUTURE_SAMPLE_RATE]:-}"
+      if [[ "${RUN_FPS_FROM_LOG}" =~ ^[0-9]+$ && "${RUN_FUTURE_SECONDS_FROM_LOG}" =~ ^[0-9]+$ && "${RUN_FUTURE_SAMPLE_RATE_FROM_LOG}" =~ ^[0-9]+$ ]]; then
+        RUN_FUTURE_SAMPLES_FROM_LOG=$(( RUN_FUTURE_SECONDS_FROM_LOG * RUN_FPS_FROM_LOG / RUN_FUTURE_SAMPLE_RATE_FROM_LOG ))
+        CFG_OPTS_FROM_LOG+=(MODEL.LSTR.FUT_MODULE "[[${RUN_FUTURE_SAMPLES_FROM_LOG}, 1, True],]")
+      elif [[ -n "${CKPT_CFG[RUN_FUT_MODULE]:-}" ]]; then
+        CFG_OPTS_FROM_LOG+=(MODEL.LSTR.FUT_MODULE "${CKPT_CFG[RUN_FUT_MODULE]}")
+      fi
+    fi
+  else
+    echo "Checkpoint log not found, skipping auto cfg extraction: ${CHECKPOINT_LOG}"
+  fi
+fi
+
+echo "Host: $(hostname)"
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
+echo "Repo: ${REPO_ROOT}"
+echo "Config: ${CONFIG_FILE}"
+echo "Checkpoint: ${CHECKPOINT}"
+echo "Checkpoint log: ${CHECKPOINT_LOG} (auto=${AUTO_CFG_FROM_CHECKPOINT_LOG})"
+echo "Auto overrides: batch/workers=${AUTO_OVERRIDE_BATCH_AND_WORKERS}, input=${AUTO_OVERRIDE_INPUT_FEATURES}, temporal=${AUTO_OVERRIDE_TEMPORAL}"
+echo "Fallback behavior: ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL=${ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL}"
+if ((${#CFG_OPTS_FROM_LOG[@]} > 0)); then
+  echo "Cfg opts from checkpoint log:"
+  printf ' %q' "${CFG_OPTS_FROM_LOG[@]}"
+  echo
+fi
+echo "Output base: ${OUTPUT_BASE_DIR}"
+echo "Score thresholds: ${SCORE_THRESHOLDS}"
+echo "Container: ${CONTAINER}"
+echo "################# GPU Status #################"
+nvidia-smi || true
+echo "#############################################"
+
+COMMON_CMD=(
+  "${CONTAINER_PYTHON}" "${EVAL_SCRIPT}"
+  --config-file "${CONFIG_FILE}"
+  --checkpoint "${CHECKPOINT}"
+  --phase "${SPLIT_PHASE}"
+  --batch-size "${BATCH_SIZE}"
+  --num-workers "${NUM_WORKERS}"
+  --max-sessions "${MAX_SESSIONS}"
+  --annotation-file "${ANNOTATION_FILES}"
+  --video-url-map "${VIDEO_URL_MAPS}"
+  --session-index-csv "${SESSION_INDEX_CSV}"
+  --video-root "${VIDEO_ROOT}"
+  --time-threshold "${TIME_THRESHOLD}"
+  --min-restart-margin "${MIN_RESTART_MARGIN}"
+  --gt-time-offset "${GT_TIME_OFFSET}"
+  --se-mode "${SE_MODE}"
+)
+if ((${#CFG_OPTS_FROM_LOG[@]} > 0)); then
+  COMMON_CMD+=(--cfg-opts "${CFG_OPTS_FROM_LOG[@]}")
+fi
+
+if [[ "${INCLUDE_BACKGROUND}" == "1" ]]; then
+  COMMON_CMD+=(--include-background)
+fi
+
+SCORE_THRESHOLDS_NORMALIZED="${SCORE_THRESHOLDS//,/ }"
+
+for SCORE_THRESHOLD in ${SCORE_THRESHOLDS_NORMALIZED}; do
+  SCORE_THRESHOLD_TAG="${SCORE_THRESHOLD//./p}"
+  OUTPUT_DIR="${OUTPUT_BASE_DIR}/${RUN_TAG}_th-${SCORE_THRESHOLD_TAG}"
+  mkdir -p "${OUTPUT_DIR}"
+
+  CMD=(
+    "${COMMON_CMD[@]}"
+    --score-threshold "${SCORE_THRESHOLD}"
+    --output-dir "${OUTPUT_DIR}"
+  )
+
+  echo "Running threshold ${SCORE_THRESHOLD} -> ${OUTPUT_DIR}"
+  printf ' %q' "${CMD[@]}"
+  echo
+
+  SRUN_ARGS=(--cpu-bind=none)
+  SINGULARITY_ARGS=(--nv --bind /orange:/orange)
+  if ! srun "${SRUN_ARGS[@]}" singularity exec "${SINGULARITY_ARGS[@]}" "${CONTAINER}" "${CMD[@]}"; then
+    if [[ "${ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL}" == "1" ]]; then
+      echo "srun launch failed; retrying with direct singularity exec inside current allocation."
+      singularity exec "${SINGULARITY_ARGS[@]}" "${CONTAINER}" "${CMD[@]}"
+    else
+      echo "srun command failed; stopping eval (set ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL=1 to enable fallback)."
+      exit 1
+    fi
+  fi
+done

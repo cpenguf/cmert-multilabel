@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import time
+import os
 from tqdm import tqdm
 import torch.utils.data as data
 import os.path as osp
@@ -44,6 +45,110 @@ from rekognition_online_action_detection.models import build_model
 from rekognition_online_action_detection.evaluation import compute_result_new, compute_result
 
 
+def score_to_prob(score, multi_label=False, dim=-1):
+    if multi_label:
+        return score.sigmoid()
+    return score.softmax(dim=dim)
+
+
+def summarize_multilabel_metrics(cfg, gt_targets, pred_scores):
+    frame_res = compute_result['multilabel_perframe'](
+        cfg,
+        gt_targets,
+        pred_scores,
+    )
+    seg_res = compute_result['multilabel_segment'](
+        cfg,
+        gt_targets,
+        pred_scores,
+    )
+    frame_log = (
+        '[multilabel frame] '
+        f"subset_acc: {frame_res['subset_accuracy']:.3f}, "
+        f"hamming_acc: {frame_res['hamming_accuracy']:.3f}, "
+        f"micro_f1: {frame_res['micro_f1']:.3f}, "
+        f"macro_f1: {frame_res['macro_f1']:.3f}"
+    )
+    seg_log = (
+        '[multilabel segment] '
+        f"micro_f1: {seg_res['micro_f1']:.3f}, "
+        f"macro_f1: {seg_res['macro_f1']:.3f}, "
+        f"iou: {cfg.MODEL.MULTI_LABEL_SEGMENT_IOU:.2f}"
+    )
+    return frame_res, seg_res, frame_log, seg_log
+
+
+def sanitize_prediction_scores(pred_scores, logger, tag):
+    scores = np.asarray(pred_scores, dtype=np.float32)
+    if scores.size == 0:
+        return scores
+    nan_count = int(np.isnan(scores).sum())
+    posinf_count = int(np.isposinf(scores).sum())
+    neginf_count = int(np.isneginf(scores).sum())
+    bad_count = nan_count + posinf_count + neginf_count
+    if bad_count > 0:
+        logger.warning(
+            '[sanity] %s contains invalid values (nan=%d, +inf=%d, -inf=%d). '
+            'Replacing with finite values and clipping to [0, 1].',
+            tag, nan_count, posinf_count, neginf_count
+        )
+        scores = np.nan_to_num(scores, nan=0.0, posinf=1.0, neginf=0.0)
+    # These are post-probability scores (sigmoid/softmax), so clamp to valid range.
+    scores = np.clip(scores, 0.0, 1.0)
+    return scores
+
+
+def choose_validation_metric(cfg,
+                             det_result,
+                             ant_result,
+                             fut_result,
+                             frame_res,
+                             seg_res,
+                             losses_dict,
+                             num_test_samples):
+    metric_name = str(cfg.SOLVER.get('BEST_METRIC', 'auto'))
+    mode = str(cfg.SOLVER.get('BEST_MODE', 'auto')).lower()
+    metric_candidates = {
+        'det_map': det_result['mean_AP'],
+        'ant_map': ant_result['mean_AP'] if ant_result is not None else None,
+        'fut_map': fut_result['mean_AP'] if fut_result is not None else None,
+        'multilabel_frame_micro_f1': frame_res['micro_f1'] if frame_res is not None else None,
+        'multilabel_frame_macro_f1': frame_res['macro_f1'] if frame_res is not None else None,
+        'multilabel_frame_subset_accuracy': frame_res['subset_accuracy'] if frame_res is not None else None,
+        'multilabel_frame_hamming_accuracy': frame_res['hamming_accuracy'] if frame_res is not None else None,
+        'multilabel_segment_micro_f1': seg_res['micro_f1'] if seg_res is not None else None,
+        'multilabel_segment_macro_f1': seg_res['macro_f1'] if seg_res is not None else None,
+        'test_tot_loss': losses_dict['tot']['test'] / max(1, num_test_samples),
+    }
+
+    if metric_name == 'auto':
+        if cfg.MODEL.MULTI_LABEL and seg_res is not None:
+            metric_name = 'multilabel_segment_micro_f1'
+        elif cfg.MODEL.MULTI_LABEL and frame_res is not None:
+            metric_name = 'multilabel_frame_micro_f1'
+        else:
+            metric_name = 'det_map'
+
+    metric_value = metric_candidates.get(metric_name, None)
+    if metric_value is None:
+        if cfg.MODEL.MULTI_LABEL and seg_res is not None:
+            metric_name = 'multilabel_segment_micro_f1'
+            metric_value = seg_res['micro_f1']
+        elif cfg.MODEL.MULTI_LABEL and frame_res is not None:
+            metric_name = 'multilabel_frame_micro_f1'
+            metric_value = frame_res['micro_f1']
+        else:
+            metric_name = 'det_map'
+            metric_value = det_result['mean_AP']
+
+    if mode == 'auto':
+        mode = 'min' if 'loss' in metric_name else 'max'
+    if mode not in ('min', 'max'):
+        mode = 'max'
+
+    return metric_name, float(metric_value), mode
+
+
 def do_perframe_det_train(cfg,
                           data_loaders,
                           model,
@@ -62,6 +167,20 @@ def do_perframe_det_train(cfg,
     s1_w = cfg.SOLVER.get('S1_W', 0.2)
     s2_w = cfg.SOLVER.get('S2_W', 1.0)
     f_w = cfg.SOLVER.get('F_W', 0.5)
+    loss_name = cfg.MODEL.CRITERIONS[0][0]
+    multi_label = cfg.MODEL.MULTI_LABEL
+    save_best_only = bool(cfg.SOLVER.get('SAVE_BEST_ONLY', False))
+    best_filename = str(cfg.SOLVER.get('BEST_FILENAME', 'best.pth'))
+    best_start_epoch = int(cfg.SOLVER.get('BEST_START_EPOCH', cfg.SOLVER.START_EPOCH))
+    best_metric_name = None
+    best_mode = None
+    best_value = None
+    best_epoch = None
+    best_path = None
+
+    if save_best_only and 'test' not in cfg.SOLVER.PHASES:
+        logger.warning('SOLVER.SAVE_BEST_ONLY=True but no test phase is configured. Falling back to periodic checkpoint save.')
+        save_best_only = False
 
     for epoch in range(cfg.SOLVER.START_EPOCH, cfg.SOLVER.START_EPOCH + cfg.SOLVER.NUM_EPOCHS):
         # Reset
@@ -85,7 +204,6 @@ def do_perframe_det_train(cfg,
                     batch_size = data[0].shape[0]
                     det_target, ant_target, fut_target = data[-1]
 
-                    loss_names = list(zip(*cfg.MODEL.CRITERIONS))[0][0]
                     scores, fut_scores = model(*[x.to(device) for x in data[:-1]])
                     tot_target = det_target.to(device)
                     if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
@@ -100,24 +218,24 @@ def do_perframe_det_train(cfg,
 
                         detant_score = detant_score.reshape(-1, cfg.DATA.NUM_CLASSES)
                         if i == 0:
-                            detant_loss = s1_w * criterion[loss_names](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
+                            detant_loss = s1_w * criterion[loss_name](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
                             if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                                det_loss = s1_w * criterion['MCE'](det_score, det_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
-                                ant_loss = s1_w * criterion['MCE'](ant_score, ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                                det_loss = s1_w * criterion[loss_name](det_score, det_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                                ant_loss = s1_w * criterion[loss_name](ant_score, ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
                         else:
-                            detant_loss += s2_w * criterion[loss_names](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
+                            detant_loss += s2_w * criterion[loss_name](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
                             if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                                det_loss += s2_w * criterion['MCE'](det_score,
+                                det_loss += s2_w * criterion[loss_name](det_score,
                                                               det_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
-                                ant_loss += s2_w * criterion['MCE'](ant_score,
+                                ant_loss += s2_w * criterion[loss_name](ant_score,
                                                               ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
                     fut_loss = torch.FloatTensor([0]).to(scores[0].device)[0]
                     for i, fut_score in enumerate(fut_scores):
                         fut_score = fut_score.reshape(-1, cfg.DATA.NUM_CLASSES)
                         if i == 0:
-                            fut_loss = f_w * criterion['MCE'](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                            fut_loss = f_w * criterion[loss_name](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
                         else:
-                            fut_loss += f_w * criterion['MCE'](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                            fut_loss += f_w * criterion[loss_name](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
 
                     loss = detant_loss + fut_loss
                     losses_dict['tot'][phase] += loss.item() * batch_size
@@ -136,23 +254,23 @@ def do_perframe_det_train(cfg,
                     else:
                         # Prepare for evaluation
                         if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                            det_score = det_score.softmax(dim=1).cpu().tolist()
+                            det_score = score_to_prob(det_score, multi_label=multi_label, dim=1).cpu().tolist()
                             det_target = det_target.reshape(-1, cfg.DATA.NUM_CLASSES).cpu().tolist()
                             pred_scores.extend(det_score)
                             gt_targets.extend(det_target)
 
-                            ant_score = ant_score.softmax(dim=1).cpu().tolist()
+                            ant_score = score_to_prob(ant_score, multi_label=multi_label, dim=1).cpu().tolist()
                             ant_target = ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).cpu().tolist()
                             ant_pred_scores.extend(ant_score)
                             ant_gt_targets.extend(ant_target)
                         else:
-                            det_score = detant_score.softmax(dim=1).cpu().tolist()
+                            det_score = score_to_prob(detant_score, multi_label=multi_label, dim=1).cpu().tolist()
                             det_target = tot_target.reshape(-1, cfg.DATA.NUM_CLASSES).cpu().tolist()
                             pred_scores.extend(det_score)
                             gt_targets.extend(det_target)
 
                         if len(fut_scores) > 0 :
-                            fut_score = fut_score.softmax(dim=1).cpu().tolist()
+                            fut_score = score_to_prob(fut_score, multi_label=multi_label, dim=1).cpu().tolist()
                             fut_target = fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).cpu().tolist()
                             fut_pred_scores.extend(fut_score)
                             fut_gt_targets.extend(fut_target)
@@ -166,26 +284,89 @@ def do_perframe_det_train(cfg,
             train_log += ' {}: {:.3f},'.format(k, v['train'] / len(data_loaders['train'].dataset))
         log.append(train_log)
 
+        det_result = None
+        ant_result = None
+        fut_result = None
+        frame_res = None
+        seg_res = None
         if 'test' in cfg.SOLVER.PHASES:
+            pred_scores_eval = sanitize_prediction_scores(pred_scores, logger, 'det_pred_scores')
+            ant_pred_scores_eval = sanitize_prediction_scores(ant_pred_scores, logger, 'ant_pred_scores')
+            fut_pred_scores_eval = sanitize_prediction_scores(fut_pred_scores, logger, 'fut_pred_scores')
+
             # Compute result
-            det_result = compute_result['perframe'](cfg, gt_targets, pred_scores, )
+            det_result = compute_result['perframe'](cfg, gt_targets, pred_scores_eval, )
             if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                ant_result = compute_result['perframe'](cfg, ant_gt_targets, ant_pred_scores, )
-            if len(fut_pred_scores)> 0:
-                fut_result = compute_result['perframe'](cfg, fut_gt_targets, fut_pred_scores, )
+                ant_result = compute_result['perframe'](cfg, ant_gt_targets, ant_pred_scores_eval, )
+            if len(fut_pred_scores_eval) > 0:
+                fut_result = compute_result['perframe'](cfg, fut_gt_targets, fut_pred_scores_eval, )
             test_log = '[test loss]'
             for k, v in losses_dict.items():
                 test_log += ' {}: {:.3f},'.format(k, v['test'] / len(data_loaders['test'].dataset))
             log.append(test_log)
             log.append('[mAP] det: {:.3f}， ant: {:.3f}, fut: {:.3f} '.format(det_result['mean_AP'],
                                ant_result['mean_AP'] if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0 else -1,
-                                                    fut_result['mean_AP'] if len(fut_pred_scores) >0 else -1))
+                                                    fut_result['mean_AP'] if len(fut_pred_scores_eval) > 0 else -1))
+            if cfg.MODEL.MULTI_LABEL:
+                frame_res, seg_res, frame_log, seg_log = summarize_multilabel_metrics(cfg, gt_targets, pred_scores_eval)
+                log.append(frame_log)
+                log.append(seg_log)
+
+            current_metric_name, current_metric_value, current_mode = choose_validation_metric(
+                cfg,
+                det_result=det_result,
+                ant_result=ant_result,
+                fut_result=fut_result,
+                frame_res=frame_res,
+                seg_res=seg_res,
+                losses_dict=losses_dict,
+                num_test_samples=len(data_loaders['test'].dataset),
+            )
+
+            if best_value is None:
+                improved = True
+            elif current_mode == 'min':
+                improved = current_metric_value < best_value
+            else:
+                improved = current_metric_value > best_value
+
+            log.append(
+                '[val] monitor: {} ({}) current: {:.5f}, best: {}'.format(
+                    current_metric_name,
+                    current_mode,
+                    current_metric_value,
+                    '{:.5f} (epoch {})'.format(best_value, best_epoch) if best_value is not None else 'None'
+                )
+            )
+
+            if epoch >= best_start_epoch and improved:
+                previous_best_path = best_path
+                best_metric_name = current_metric_name
+                best_mode = current_mode
+                best_value = current_metric_value
+                best_epoch = epoch
+                if save_best_only:
+                    best_path = checkpointer.save(
+                        epoch,
+                        model,
+                        optimizer,
+                        filename=best_filename,
+                        extra_state={
+                            'best_metric_name': best_metric_name,
+                            'best_metric_mode': best_mode,
+                            'best_metric_value': best_value,
+                            'best_epoch': best_epoch,
+                        },
+                    )
+                    if previous_best_path is not None and previous_best_path != best_path and osp.isfile(previous_best_path):
+                        os.remove(previous_best_path)
+                log.append('[checkpoint] updated best checkpoint: epoch {} ({:.5f})'.format(best_epoch, best_value))
 
         log.append('running time: {:.2f} sec'.format(end - start, ))
         logger.info(' | '.join(log))
 
-        # Save checkpoint for model and optimizer
-        if epoch % cfg.SOLVER.SAVE_EVERY == 0 and epoch >= 8:
+        # Save periodic checkpoints only when best-only mode is disabled.
+        if (not save_best_only) and epoch % cfg.SOLVER.SAVE_EVERY == 0 and epoch >= 8:
             checkpointer.save(epoch, model, optimizer)
 
         if not training:
@@ -193,6 +374,19 @@ def do_perframe_det_train(cfg,
 
         # Shuffle dataset for next epoch
         data_loaders['train'].dataset.shuffle()
+
+    if save_best_only:
+        if best_epoch is None:
+            logger.warning('Best-checkpoint mode was enabled but no validation improvement was recorded.')
+        else:
+            logger.info(
+                'Best checkpoint summary: epoch=%s, metric=%s, mode=%s, value=%.5f, path=%s',
+                best_epoch,
+                best_metric_name,
+                best_mode,
+                best_value,
+                best_path,
+            )
 
 
 def main(cfg):
@@ -230,6 +424,15 @@ def main(cfg):
     scheduler = build_scheduler(
         cfg, optimizer, len(data_loaders['train']))
 
+    if cfg.SOLVER.get('SAVE_BEST_ONLY', False):
+        logger.info(
+            'Best-checkpoint mode enabled: monitor=%s, mode=%s, start_epoch=%s, filename=%s',
+            cfg.SOLVER.get('BEST_METRIC', 'auto'),
+            cfg.SOLVER.get('BEST_MODE', 'auto'),
+            cfg.SOLVER.get('BEST_START_EPOCH', cfg.SOLVER.START_EPOCH),
+            cfg.SOLVER.get('BEST_FILENAME', 'best.pth'),
+        )
+
     do_perframe_det_train(
         cfg,
         data_loaders,
@@ -266,7 +469,7 @@ def do_perframe_det(cfg, model, device, logger):
         for batch_idx, data in enumerate(pbar, start=1):
             target, _, _ = data[-4]
             score = model(*[x.to(device) for x in data[:-4]])
-            score = score[0][-1].softmax(dim=-1).cpu().numpy()
+            score = score_to_prob(score[0][-1], multi_label=cfg.MODEL.MULTI_LABEL, dim=-1).cpu().numpy()
 
             for bs, (session, query_indices, num_frames) in enumerate(zip(*data[-3:])):
                 if session not in pred_scores:
@@ -298,10 +501,15 @@ def do_perframe_det(cfg, model, device, logger):
         if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
             maps_list = []
             for t_a in range(0, cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES):
+                ant_scores_ta = sanitize_prediction_scores(
+                    np.concatenate(list(ant_scores.values()), axis=0)[:, :, t_a],
+                    logger,
+                    f'ant_scores_t{t_a + 1}'
+                )
                 result = compute_result['perframe'](
                     cfg,
                     np.concatenate(list(gt_targets.values()), axis=0),
-                    np.concatenate(list(ant_scores.values()), axis=0)[:, :, t_a],
+                    ant_scores_ta,
                 )
                 logger.info('Action anticipation ({:.2f}s) perframe m{}: {:.5f}'.format(
                     (t_a + 1) / cfg.DATA.FPS * cfg.MODEL.LSTR.ANTICIPATION_SAMPLE_RATE,
@@ -311,13 +519,26 @@ def do_perframe_det(cfg, model, device, logger):
             logger.info('Action anticipation (mean) perframe m{}: {:.5f}'.format(
                 cfg.DATA.METRICS, np.mean(maps_list)
             ))
+        pred_scores_eval = sanitize_prediction_scores(
+            np.concatenate(list(pred_scores.values()), axis=0),
+            logger,
+            'det_pred_scores',
+        )
         result = compute_result['perframe'](
             cfg,
             np.concatenate(list(gt_targets.values()), axis=0),
-            np.concatenate(list(pred_scores.values()), axis=0),
+            pred_scores_eval,
         )
         logger.info('Action detection perframe m{}: {:.5f}'.format(
             cfg.DATA.METRICS, result['mean_AP']))
+        if cfg.MODEL.MULTI_LABEL:
+            _, _, frame_log, seg_log = summarize_multilabel_metrics(
+                cfg,
+                np.concatenate(list(gt_targets.values()), axis=0),
+                pred_scores_eval,
+            )
+            logger.info(frame_log)
+            logger.info(seg_log)
 
         # import os.path as osp
         # pkl.dump({'cfg': cfg,
@@ -353,4 +574,3 @@ if __name__ == '__main__':
         main(cfg)
     else:
         infer(cfg)
-
