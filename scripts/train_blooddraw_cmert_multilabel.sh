@@ -65,18 +65,18 @@ RUN_OBJECT_FEATURE="${RUN_OBJECT_FEATURE:-${DEFAULT_RUN_OBJECT_FEATURE}}"
 # - both: train uses __pro1 + __pro3, test/validation use __pro1 only
 TRAIN_VIEW_MODE="${TRAIN_VIEW_MODE:-pro1}"  # pro1|both
 EVAL_VIEW_SUFFIX="${EVAL_VIEW_SUFFIX:-__pro1}"
-LR_VALUES=("1e-4" "5e-5")
+LR_VALUES=("1e-4") #"5e-5"
 RUN_BATCH_SIZE="16"
 RUN_SEED="0"
 RUN_FPS="4"
-LONG_SEC_VALUES=("8" "16" "32")
+LONG_SEC_VALUES=("8") # "16" "32"
 RUN_LONG_SAMPLE_RATE="1"
 WORK_SEC_VALUES=("4")
 RUN_WORK_SAMPLE_RATE="1"
 CONTEXT_SEC_VALUES=("1.0" "2.0")
 RUN_CONTEXT_SAMPLE_RATE="1"
 RUN_ANTICIPATION_SECONDS="1"
-FUTURE_SEC_VALUES=("2" "4")
+FUTURE_SEC_VALUES=("4") #"2"
 RUN_FUTURE_SAMPLE_RATE="1"
 RUN_SAVE_BEST_ONLY="True"
 RUN_BEST_METRIC="det_map"
@@ -84,6 +84,8 @@ RUN_BEST_MODE="max"
 RUN_BEST_START_EPOCH="1"
 RUN_BEST_FILENAME="best.pth"
 RUN_SESSION_SUFFIX="${RUN_SESSION_SUFFIX:-}"
+# Optional DATA.DATA_INFO override (absolute or repo-relative).
+RUN_DATA_INFO="${RUN_DATA_INFO:-}"
 ENABLE_DIRECT_FALLBACK_ON_SRUN_FAIL="0"
 
 # Cache root for all major caches during container execution.
@@ -101,6 +103,20 @@ fi
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "Config not found: ${CONFIG_FILE}"
   exit 1
+fi
+
+if [[ -n "${RUN_DATA_INFO}" ]]; then
+  if [[ "${RUN_DATA_INFO}" = /* ]]; then
+    RUN_DATA_INFO_RESOLVED="${RUN_DATA_INFO}"
+  else
+    RUN_DATA_INFO_RESOLVED="${REPO_ROOT}/${RUN_DATA_INFO}"
+  fi
+  if [[ ! -f "${RUN_DATA_INFO_RESOLVED}" ]]; then
+    echo "RUN_DATA_INFO file not found: ${RUN_DATA_INFO_RESOLVED}"
+    exit 1
+  fi
+else
+  RUN_DATA_INFO_RESOLVED=""
 fi
 
 if [[ ! -d "${CONTAINER}" ]]; then
@@ -185,6 +201,7 @@ echo "Input modality: ${RUN_MODALITY}"
 echo "Visual feature: ${RUN_VISUAL_FEATURE}"
 echo "Motion feature: ${RUN_MOTION_FEATURE}"
 echo "Object feature: ${RUN_OBJECT_FEATURE}"
+echo "Data info override: ${RUN_DATA_INFO_RESOLVED:-<from config>}"
 echo "Train view mode: ${TRAIN_VIEW_MODE}"
 echo "Train suffixes: ${RUN_TRAIN_FEATURE_SUFFIXES}"
 echo "Eval suffix (test/validation): ${EVAL_VIEW_SUFFIX}"
@@ -255,6 +272,12 @@ for RUN_LR in "${LR_VALUES[@]}"; do
             SOLVER.BEST_FILENAME "${RUN_BEST_FILENAME}"
             SESSION "${RUN_SESSION}"
           )
+
+          if [[ -n "${RUN_DATA_INFO_RESOLVED}" ]]; then
+            CMD+=(
+              DATA.DATA_INFO "${RUN_DATA_INFO_RESOLVED}"
+            )
+          fi
 
           echo "Running command:"
           printf ' %q' "${CMD[@]}"
