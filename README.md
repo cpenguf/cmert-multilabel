@@ -38,25 +38,20 @@ Original benchmark configs are still present:
    - BloodAnalysis: `scripts/extract_bloodanalysis_dinov3_videomaev2_features.sh`
 
 
-## Splint Data Preparation
+## Splint Support
 
-Splint support is single-label by default. For overlapping annotations, the conversion scripts choose the active event whose full annotated duration is longest.
+Splint support is single-label by default and expects prepared CMeRT data files under `data/Splint/`, matching the BloodDraw/BloodAnalysis pattern used in this repo. Data conversion scripts are not included in this repository; prepare the per-frame targets and `session_index.csv` externally, then place them under the expected data folder.
 
-```bash
-# Build single-label targets and data_info entry for collect 04/05
-python scripts/prepare_splint_cmert_multicollect_data.py \
-  --collect mayo-collect-04=/path/to/Splint-mayo-collect-04 \
-  --collect mayo-collect-05=/path/to/Splint-mayo-collect-05 \
-  --target-fps 4 \
-  --overwrite-existing-targets
+Expected local files after data preparation:
 
-# Extract DINOv3 + VideoMAEv2 features for a collect
-VIDEO_ROOT=/path/to/Splint-mayo-collect-04 \
-COLLECT_FILTER=mayo-collect-04 \
-bash scripts/extract_splint_dinov3_videomaev2_features.sh
+```text
+data/Splint/session_index.csv
+data/Splint/target_perframe_singlelabel/*.npy
+data/Splint/features/...
 ```
 
-Training/evaluation launchers are available as:
+Feature extraction, training, and evaluation launchers are available as:
+- `scripts/extract_splint_dinov3_videomaev2_features.sh`
 - `scripts/train_splint_cmert_singlelabel_local.sh`
 - `scripts/eval_splint_cmert_singlelabel_repo_aligned_local.sh`
 - `scripts/select_splint_best_checkpoint_by_complete_accuracy_start_local.sh`
