@@ -98,6 +98,71 @@ def sanitize_prediction_scores(pred_scores, logger, tag):
     return scores
 
 
+def build_boundary_sample_weights(target, cfg):
+    if not cfg.SOLVER.BOUNDARY_LOSS.ENABLED:
+        return None
+    if target.ndim != 3:
+        return None
+
+    target = target.float()
+    batch_size, num_frames, num_classes = target.shape
+    if num_frames == 0:
+        return None
+
+    fps = float(cfg.DATA.FPS)
+    start_window_sec = float(cfg.SOLVER.BOUNDARY_LOSS.START_WINDOW_SEC)
+    start_weight = float(cfg.SOLVER.BOUNDARY_LOSS.START_WEIGHT)
+    transition_weight = float(cfg.SOLVER.BOUNDARY_LOSS.TRANSITION_WEIGHT)
+    radius = max(0, int(round(start_window_sec * fps)))
+
+    fg_target = target.clone()
+    ignore_index = cfg.DATA.IGNORE_INDEX
+    if ignore_index is not None:
+        ignore_index = int(ignore_index)
+        if 0 <= ignore_index < num_classes:
+            fg_target[..., ignore_index] = 0
+
+    prev_fg = torch.zeros_like(fg_target)
+    if num_frames > 1:
+        prev_fg[:, 1:] = fg_target[:, :-1]
+    start_mask = ((prev_fg <= 0.5) & (fg_target > 0.5)).any(dim=-1)
+
+    transition_mask = torch.zeros(
+        (batch_size, num_frames),
+        dtype=torch.bool,
+        device=target.device,
+    )
+    if num_frames > 1:
+        transition_mask[:, 1:] = (target[:, 1:] != target[:, :-1]).any(dim=-1)
+
+    if radius > 0:
+        start_mask = F.max_pool1d(
+            start_mask.float().unsqueeze(1),
+            kernel_size=2 * radius + 1,
+            stride=1,
+            padding=radius,
+        ).squeeze(1).bool()
+
+    weights = torch.ones(
+        (batch_size, num_frames),
+        dtype=torch.float32,
+        device=target.device,
+    )
+    if start_weight > 1.0:
+        weights = torch.where(
+            start_mask,
+            torch.full_like(weights, start_weight),
+            weights,
+        )
+    if transition_weight > 1.0:
+        weights = torch.where(
+            transition_mask,
+            torch.maximum(weights, torch.full_like(weights, transition_weight)),
+            weights,
+        )
+    return weights
+
+
 def choose_validation_metric(cfg,
                              det_result,
                              ant_result,
@@ -167,9 +232,11 @@ def do_perframe_det_train(cfg,
     s1_w = cfg.SOLVER.get('S1_W', 0.2)
     s2_w = cfg.SOLVER.get('S2_W', 1.0)
     f_w = cfg.SOLVER.get('F_W', 0.5)
+    grad_clip_max_norm = float(cfg.SOLVER.get('GRAD_CLIP_MAX_NORM', 0.0))
     loss_name = cfg.MODEL.CRITERIONS[0][0]
     multi_label = cfg.MODEL.MULTI_LABEL
     save_best_only = bool(cfg.SOLVER.get('SAVE_BEST_ONLY', False))
+    save_start_epoch = int(cfg.SOLVER.get('SAVE_START_EPOCH', 8))
     best_filename = str(cfg.SOLVER.get('BEST_FILENAME', 'best.pth'))
     best_start_epoch = int(cfg.SOLVER.get('BEST_START_EPOCH', cfg.SOLVER.START_EPOCH))
     best_metric_name = None
@@ -205,9 +272,21 @@ def do_perframe_det_train(cfg,
                     det_target, ant_target, fut_target = data[-1]
 
                     scores, fut_scores = model(*[x.to(device) for x in data[:-1]])
-                    tot_target = det_target.to(device)
+                    det_target_device = det_target.to(device)
+                    ant_target_device = ant_target.to(device)
+                    fut_target_device = fut_target.to(device)
+                    tot_target = det_target_device
                     if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                        tot_target = torch.cat((det_target, ant_target), dim=1).to(device)
+                        tot_target = torch.cat((det_target_device, ant_target_device), dim=1)
+
+                    tot_sample_weight = build_boundary_sample_weights(tot_target, cfg)
+                    det_sample_weight = build_boundary_sample_weights(det_target_device, cfg)
+                    ant_sample_weight = build_boundary_sample_weights(ant_target_device, cfg)
+                    fut_sample_weight = (
+                        build_boundary_sample_weights(fut_target_device, cfg)
+                        if cfg.SOLVER.BOUNDARY_LOSS.APPLY_TO_FUTURE
+                        else None
+                    )
 
                     for i, detant_score in enumerate(scores):
                         if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
@@ -218,24 +297,54 @@ def do_perframe_det_train(cfg,
 
                         detant_score = detant_score.reshape(-1, cfg.DATA.NUM_CLASSES)
                         if i == 0:
-                            detant_loss = s1_w * criterion[loss_name](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
+                            detant_loss = s1_w * criterion[loss_name](
+                                detant_score,
+                                tot_target.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                sample_weight=tot_sample_weight.reshape(-1) if tot_sample_weight is not None else None,
+                            )
                             if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                                det_loss = s1_w * criterion[loss_name](det_score, det_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
-                                ant_loss = s1_w * criterion[loss_name](ant_score, ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                                det_loss = s1_w * criterion[loss_name](
+                                    det_score,
+                                    det_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                    sample_weight=det_sample_weight.reshape(-1) if det_sample_weight is not None else None,
+                                )
+                                ant_loss = s1_w * criterion[loss_name](
+                                    ant_score,
+                                    ant_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                    sample_weight=ant_sample_weight.reshape(-1) if ant_sample_weight is not None else None,
+                                )
                         else:
-                            detant_loss += s2_w * criterion[loss_name](detant_score, tot_target.reshape(-1, cfg.DATA.NUM_CLASSES))
+                            detant_loss += s2_w * criterion[loss_name](
+                                detant_score,
+                                tot_target.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                sample_weight=tot_sample_weight.reshape(-1) if tot_sample_weight is not None else None,
+                            )
                             if cfg.MODEL.LSTR.ANTICIPATION_NUM_SAMPLES > 0:
-                                det_loss += s2_w * criterion[loss_name](det_score,
-                                                              det_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
-                                ant_loss += s2_w * criterion[loss_name](ant_score,
-                                                              ant_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                                det_loss += s2_w * criterion[loss_name](
+                                    det_score,
+                                    det_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                    sample_weight=det_sample_weight.reshape(-1) if det_sample_weight is not None else None,
+                                )
+                                ant_loss += s2_w * criterion[loss_name](
+                                    ant_score,
+                                    ant_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                    sample_weight=ant_sample_weight.reshape(-1) if ant_sample_weight is not None else None,
+                                )
                     fut_loss = torch.FloatTensor([0]).to(scores[0].device)[0]
                     for i, fut_score in enumerate(fut_scores):
                         fut_score = fut_score.reshape(-1, cfg.DATA.NUM_CLASSES)
                         if i == 0:
-                            fut_loss = f_w * criterion[loss_name](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                            fut_loss = f_w * criterion[loss_name](
+                                fut_score,
+                                fut_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                sample_weight=fut_sample_weight.reshape(-1) if fut_sample_weight is not None else None,
+                            )
                         else:
-                            fut_loss += f_w * criterion[loss_name](fut_score, fut_target.reshape(-1, cfg.DATA.NUM_CLASSES).to(device))
+                            fut_loss += f_w * criterion[loss_name](
+                                fut_score,
+                                fut_target_device.reshape(-1, cfg.DATA.NUM_CLASSES),
+                                sample_weight=fut_sample_weight.reshape(-1) if fut_sample_weight is not None else None,
+                            )
 
                     loss = detant_loss + fut_loss
                     losses_dict['tot'][phase] += loss.item() * batch_size
@@ -248,6 +357,8 @@ def do_perframe_det_train(cfg,
                         optimizer.zero_grad()
                         if loss.item() != 0:
                             loss.backward()
+                            if grad_clip_max_norm > 0:
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_max_norm)
                             optimizer.step()
                             ema.update()
                             scheduler.step()
@@ -366,7 +477,7 @@ def do_perframe_det_train(cfg,
         logger.info(' | '.join(log))
 
         # Save periodic checkpoints only when best-only mode is disabled.
-        if (not save_best_only) and epoch % cfg.SOLVER.SAVE_EVERY == 0 and epoch >= 8:
+        if (not save_best_only) and epoch % cfg.SOLVER.SAVE_EVERY == 0 and epoch >= save_start_epoch:
             checkpointer.save(epoch, model, optimizer)
 
         if not training:
@@ -431,6 +542,15 @@ def main(cfg):
             cfg.SOLVER.get('BEST_MODE', 'auto'),
             cfg.SOLVER.get('BEST_START_EPOCH', cfg.SOLVER.START_EPOCH),
             cfg.SOLVER.get('BEST_FILENAME', 'best.pth'),
+        )
+    if cfg.SOLVER.BOUNDARY_LOSS.ENABLED:
+        logger.info(
+            'Boundary-weighted loss enabled: start_window=%.3fs, start_weight=%.3f, '
+            'transition_weight=%.3f, apply_to_future=%s',
+            float(cfg.SOLVER.BOUNDARY_LOSS.START_WINDOW_SEC),
+            float(cfg.SOLVER.BOUNDARY_LOSS.START_WEIGHT),
+            float(cfg.SOLVER.BOUNDARY_LOSS.TRANSITION_WEIGHT),
+            bool(cfg.SOLVER.BOUNDARY_LOSS.APPLY_TO_FUTURE),
         )
 
     do_perframe_det_train(

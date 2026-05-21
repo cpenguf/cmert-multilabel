@@ -3,9 +3,10 @@
 
 Pipeline:
 1) Run CMeRT stream inference to get per-frame class probabilities.
-2) Convert per-frame labels into sparse start/end TaskEvents using ActivityFusion.
-3) Write repo-style detection files: detections/<video>.detections.json.
-4) Evaluate with the same metric stack as multitags eval_detections:
+2) Optionally smooth/filter per-frame labels and sparse predicted segments.
+3) Convert per-frame labels into sparse start/end TaskEvents using ActivityFusion.
+4) Write repo-style detection files: detections/<video>.detections.json.
+5) Evaluate with the same metric stack as multitags eval_detections:
    - AP/mAP at IoU thresholds
    - complete-accuracy / precision / recall / F1 at time thresholds
 """
@@ -18,6 +19,7 @@ import json
 import logging
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
@@ -43,6 +45,13 @@ from rekognition_online_action_detection.utils.parser import load_cfg  # noqa: E
 LOGGER = logging.getLogger("cmert_repo_eval")
 
 
+@dataclass
+class Segment:
+    label: str
+    start: float
+    end: float
+
+
 def add_multitags_src(multitags_collab_src: Path) -> None:
     src = multitags_collab_src.resolve()
     if not src.exists():
@@ -50,6 +59,18 @@ def add_multitags_src(multitags_collab_src: Path) -> None:
     src_s = str(src)
     if src_s not in sys.path:
         sys.path.insert(0, src_s)
+
+
+def load_multitags_task_model(model_id: str):
+    """Load the multitags task schema across old and new multitags APIs."""
+    try:
+        from multitags_collab.tasks.task_model import TaskModel
+
+        return TaskModel.from_file(model_id)
+    except (ImportError, ModuleNotFoundError):
+        from multitags_collab.tasks.task_definition import TaskDefinition
+
+        return TaskDefinition.from_json_file(model_id=model_id)
 
 
 def parse_csv_list(raw: str) -> List[str]:
@@ -290,9 +311,8 @@ def build_gt_df_from_annotation_files(
     from multitags_collab.action_detection.annotation_reader import ActionAnnotationReader
     from multitags_collab.action_detection.activity_fusion.utils import events_to_interval_df
     from multitags_collab.action_detection.types import ActionEventsForVideo, TaskEvent
-    from multitags_collab.tasks.task_model import TaskModel
 
-    task_model = TaskModel.from_file(inference_config.task_model_id)
+    task_model = load_multitags_task_model(inference_config.task_model_id)
     annotation_reader = ActionAnnotationReader(task_model)
     selected_rel_paths = {spec.path.as_posix() for spec in dataset_config.video_specs}
 
@@ -485,6 +505,198 @@ def remap_and_filter_labels(
     return mapped
 
 
+def majority_vote_label_filter(label_indices: np.ndarray, window_frames: int) -> np.ndarray:
+    """Smooth single-label frame predictions with a centered majority window."""
+    window_frames = int(window_frames)
+    if window_frames <= 1 or label_indices.size == 0:
+        return label_indices
+    if window_frames % 2 == 0:
+        window_frames += 1
+
+    half_window = window_frames // 2
+    max_label = int(np.max(label_indices)) if label_indices.size else 0
+    smoothed = np.empty_like(label_indices)
+    for idx in range(label_indices.shape[0]):
+        lo = max(0, idx - half_window)
+        hi = min(label_indices.shape[0], idx + half_window + 1)
+        counts = np.bincount(label_indices[lo:hi], minlength=max_label + 1)
+        smoothed[idx] = int(np.argmax(counts))
+    return smoothed
+
+
+def apply_switch_margin(label_indices: np.ndarray, scores: np.ndarray, margin: float) -> np.ndarray:
+    """Suppress low-confidence single-label class switches.
+
+    A frame can switch from the previous class to a new class only when the
+    new class probability exceeds the previous class probability by `margin`.
+    """
+    margin = float(margin)
+    if margin <= 0.0 or label_indices.size <= 1:
+        return label_indices
+
+    gated = label_indices.copy()
+    for idx in range(1, gated.shape[0]):
+        prev_label = int(gated[idx - 1])
+        next_label = int(label_indices[idx])
+        if next_label == prev_label:
+            gated[idx] = next_label
+            continue
+        prev_score = float(scores[idx, prev_label]) if 0 <= prev_label < scores.shape[1] else 0.0
+        next_score = float(scores[idx, next_label]) if 0 <= next_label < scores.shape[1] else 0.0
+        if (next_score - prev_score) < margin:
+            gated[idx] = prev_label
+        else:
+            gated[idx] = next_label
+    return gated
+
+
+def events_to_segments(events: Sequence, video_end_time: float) -> List[Segment]:
+    open_starts: Dict[str, float] = {}
+    segments: List[Segment] = []
+    for evt in sorted(events, key=lambda e: float(e.event.get("time", 0.0))):
+        label = str(evt.event.get("label", "")).strip()
+        phase = str(evt.event.get("phase", "start"))
+        event_time = float(evt.event.get("time", 0.0))
+        if not label:
+            continue
+        if phase == "start":
+            if label not in open_starts:
+                open_starts[label] = event_time
+        elif phase == "end":
+            start_time = open_starts.pop(label, None)
+            if start_time is not None and event_time > start_time:
+                segments.append(Segment(label=label, start=start_time, end=event_time))
+
+    for label, start_time in open_starts.items():
+        if video_end_time > start_time:
+            segments.append(Segment(label=label, start=start_time, end=video_end_time))
+
+    segments.sort(key=lambda seg: (seg.start, seg.end, seg.label))
+    return segments
+
+
+def merge_short_segment_gaps(segments: Sequence[Segment], max_gap_seconds: float) -> List[Segment]:
+    max_gap_seconds = float(max_gap_seconds)
+    if max_gap_seconds <= 0.0 or not segments:
+        return list(segments)
+
+    by_label: Dict[str, List[Segment]] = {}
+    for seg in segments:
+        by_label.setdefault(seg.label, []).append(seg)
+
+    merged: List[Segment] = []
+    for label, label_segments in by_label.items():
+        label_segments = sorted(label_segments, key=lambda seg: (seg.start, seg.end))
+        current = label_segments[0]
+        for next_seg in label_segments[1:]:
+            if (next_seg.start - current.end) <= max_gap_seconds:
+                current = Segment(
+                    label=label,
+                    start=current.start,
+                    end=max(current.end, next_seg.end),
+                )
+            else:
+                merged.append(current)
+                current = next_seg
+        merged.append(current)
+
+    merged.sort(key=lambda seg: (seg.start, seg.end, seg.label))
+    return merged
+
+
+def filter_short_segments(segments: Sequence[Segment], min_duration_seconds: float) -> List[Segment]:
+    min_duration_seconds = float(min_duration_seconds)
+    if min_duration_seconds <= 0.0:
+        return list(segments)
+    return [
+        seg
+        for seg in segments
+        if (float(seg.end) - float(seg.start)) >= min_duration_seconds
+    ]
+
+
+def enforce_segment_label_order(
+    segments: Sequence[Segment],
+    label_order: Sequence[str],
+    backtrack_tolerance: int,
+) -> List[Segment]:
+    rank_by_label = {label: idx for idx, label in enumerate(label_order)}
+    if not rank_by_label:
+        return list(segments)
+
+    kept: List[Segment] = []
+    last_rank: Optional[int] = None
+    for seg in sorted(segments, key=lambda item: (item.start, item.end, item.label)):
+        rank = rank_by_label.get(seg.label)
+        if rank is None:
+            kept.append(seg)
+            continue
+        if last_rank is None or rank >= (last_rank - int(backtrack_tolerance)):
+            kept.append(seg)
+            if last_rank is None or rank > last_rank:
+                last_rank = rank
+    return kept
+
+
+def segments_to_events(segments: Sequence[Segment], *, model_id: str, fps: float) -> List:
+    from multitags_collab.action_detection.types import TaskEvent
+
+    events = []
+    for seg in sorted(segments, key=lambda item: (item.start, item.end, item.label)):
+        start_evt = TaskEvent(
+            event={"label": seg.label, "phase": "start", "time": float(seg.start)},
+            model_id=model_id,
+            frame_id=int(round(float(seg.start) * float(fps))),
+        )
+        end_evt = TaskEvent(
+            event={"label": seg.label, "phase": "end", "time": float(seg.end)},
+            model_id=model_id,
+            frame_id=int(round(float(seg.end) * float(fps))),
+        )
+        events.extend([start_evt, end_evt])
+    events.sort(key=lambda evt: float(evt.event["time"]))
+    return events
+
+
+def postprocess_detection_events(
+    events: Sequence,
+    *,
+    fps: float,
+    num_frames: int,
+    model_id: str,
+    min_segment_duration: float,
+    merge_gap: float,
+    enforce_label_order: bool,
+    order_backtrack_tolerance: int,
+    label_order: Sequence[str],
+) -> List:
+    if (
+        float(min_segment_duration) <= 0.0
+        and float(merge_gap) <= 0.0
+        and not bool(enforce_label_order)
+    ):
+        return list(events)
+
+    video_end_time = float(max(num_frames - 1, 0)) / float(fps)
+    segments = events_to_segments(events, video_end_time=video_end_time)
+    original_count = len(segments)
+    segments = merge_short_segment_gaps(segments, max_gap_seconds=float(merge_gap))
+    segments = filter_short_segments(segments, min_duration_seconds=float(min_segment_duration))
+    if enforce_label_order:
+        segments = enforce_segment_label_order(
+            segments,
+            label_order=label_order,
+            backtrack_tolerance=int(order_backtrack_tolerance),
+        )
+    if len(segments) != original_count:
+        LOGGER.debug(
+            "Postprocessed segments: %d -> %d",
+            original_count,
+            len(segments),
+        )
+    return segments_to_events(segments, model_id=model_id, fps=fps)
+
+
 def scores_to_detection_events(
     scores: np.ndarray,
     *,
@@ -497,6 +709,12 @@ def scores_to_detection_events(
     task_model,
     inference_config,
     min_restart_margin: float,
+    single_label_smoothing_window: int,
+    single_label_switch_margin: float,
+    min_segment_duration: float,
+    merge_gap: float,
+    enforce_label_order: bool,
+    order_backtrack_tolerance: int,
     unknown_counter: Dict[str, int],
 ):
     from multitags_collab.action_detection.activity_fusion.fusion_node import ActivityFusion
@@ -512,16 +730,38 @@ def scores_to_detection_events(
     allowed_step_labels = set(inference_config.step_event_labels)
     ignored_step_names = set(getattr(inference_config, "ignored_step_names", []) or [])
 
+    single_label_indices: Optional[np.ndarray] = None
+    if not multi_label:
+        single_label_indices = np.argmax(scores, axis=1).astype(np.int64)
+        single_label_indices = apply_switch_margin(
+            single_label_indices,
+            scores=scores,
+            margin=float(single_label_switch_margin),
+        )
+        single_label_indices = majority_vote_label_filter(
+            single_label_indices,
+            window_frames=int(single_label_smoothing_window),
+        )
+
     events = []
     for frame_idx in range(scores.shape[0]):
-        raw_labels = choose_frame_labels(
-            score_row=scores[frame_idx],
-            class_names=class_names,
-            threshold=threshold,
-            multi_label=multi_label,
-            include_background=include_background,
-            ignore_index=ignore_index,
-        )
+        if single_label_indices is not None:
+            selected_idx = int(single_label_indices[frame_idx])
+            raw_labels = []
+            if 0 <= selected_idx < len(class_names):
+                if (include_background or selected_idx != 0) and not (
+                    ignore_index >= 0 and selected_idx == ignore_index
+                ):
+                    raw_labels = [class_names[selected_idx]]
+        else:
+            raw_labels = choose_frame_labels(
+                score_row=scores[frame_idx],
+                class_names=class_names,
+                threshold=threshold,
+                multi_label=multi_label,
+                include_background=include_background,
+                ignore_index=ignore_index,
+            )
         mapped_labels = remap_and_filter_labels(
             raw_labels,
             task_model=task_model,
@@ -541,6 +781,17 @@ def scores_to_detection_events(
         events.extend(new_events)
 
     events.sort(key=lambda evt: float(evt.event["time"]))
+    events = postprocess_detection_events(
+        events,
+        fps=float(fps),
+        num_frames=int(scores.shape[0]),
+        model_id=inference_config.task_model_id,
+        min_segment_duration=float(min_segment_duration),
+        merge_gap=float(merge_gap),
+        enforce_label_order=bool(enforce_label_order),
+        order_backtrack_tolerance=int(order_backtrack_tolerance),
+        label_order=inference_config.step_event_labels,
+    )
     return events
 
 
@@ -586,6 +837,45 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--time-thresholds", default="1.0,3.0,5.0")
     parser.add_argument("--min-restart-margin", type=float, default=1.0)
+    parser.add_argument(
+        "--single-label-smoothing-window",
+        type=int,
+        default=1,
+        help="Centered majority-vote window in frames for single-label argmax predictions.",
+    )
+    parser.add_argument(
+        "--single-label-switch-margin",
+        type=float,
+        default=0.0,
+        help=(
+            "Single-label class switches require new_prob - previous_prob >= this margin. "
+            "0 disables the gate."
+        ),
+    )
+    parser.add_argument(
+        "--min-segment-duration",
+        type=float,
+        default=0.0,
+        help="Drop predicted sparse segments shorter than this duration in seconds.",
+    )
+    parser.add_argument(
+        "--merge-gap",
+        type=float,
+        default=0.0,
+        help="Merge same-label predicted sparse segments separated by at most this many seconds.",
+    )
+    parser.add_argument(
+        "--enforce-label-order",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Drop predicted segments that move backward in inference_config.step_event_labels order.",
+    )
+    parser.add_argument(
+        "--order-backtrack-tolerance",
+        type=int,
+        default=0,
+        help="Allowed backward label-order steps when --enforce-label-order is enabled.",
+    )
 
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--cfg-opts", nargs="*", default=[])
@@ -633,7 +923,6 @@ def main() -> None:
         InferenceConfig,
         VideoSpec,
     )
-    from multitags_collab.tasks.task_model import TaskModel  # noqa: E402
 
     if "ACTION_LLM_SERVICE_URL" not in os.environ:
         os.environ["ACTION_LLM_SERVICE_URL"] = args.action_llm_base_url
@@ -642,7 +931,7 @@ def main() -> None:
     if args.task_model_id:
         overrides["task_model_id"] = args.task_model_id
     inference_config = InferenceConfig.from_file(args.inference_config_name, **overrides)
-    task_model = TaskModel.from_file(inference_config.task_model_id)
+    task_model = load_multitags_task_model(inference_config.task_model_id)
     LOGGER.info("Inference config task_model_id=%s", inference_config.task_model_id)
 
     cfg = build_cfg_from_args(args)
@@ -699,6 +988,12 @@ def main() -> None:
             task_model=task_model,
             inference_config=inference_config,
             min_restart_margin=float(args.min_restart_margin),
+            single_label_smoothing_window=int(args.single_label_smoothing_window),
+            single_label_switch_margin=float(args.single_label_switch_margin),
+            min_segment_duration=float(args.min_segment_duration),
+            merge_gap=float(args.merge_gap),
+            enforce_label_order=bool(args.enforce_label_order),
+            order_backtrack_tolerance=int(args.order_backtrack_tolerance),
             unknown_counter=unknown_counter,
         )
 
@@ -761,6 +1056,12 @@ def main() -> None:
         "only_required": bool(args.only_required),
         "multi_label_model": bool(cfg.MODEL.MULTI_LABEL),
         "min_restart_margin": float(args.min_restart_margin),
+        "single_label_smoothing_window": int(args.single_label_smoothing_window),
+        "single_label_switch_margin": float(args.single_label_switch_margin),
+        "min_segment_duration": float(args.min_segment_duration),
+        "merge_gap": float(args.merge_gap),
+        "enforce_label_order": bool(args.enforce_label_order),
+        "order_backtrack_tolerance": int(args.order_backtrack_tolerance),
     }
     with open(output_dir / "run_meta.json", "w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2)

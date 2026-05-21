@@ -8,7 +8,7 @@ with additional engineering updates in this branch for blood procedure datasets.
 
 This branch (`cmert-multilabel-repo`) adds:
 - Multi-label training/evaluation support (BCE-based pipeline)
-- BloodDraw and BloodAnalysis dataset configs
+- BloodDraw, BloodAnalysis, and Splint dataset configs
 - Data conversion notebooks for Label Studio style annotations
 - Feature extraction scripts (DINOv3 + VideoMAEv2, RVM, SigLIP2)
 - Dataset balancing utilities
@@ -20,7 +20,7 @@ Original benchmark configs are still present:
 
 ## Repository Layout
 
-- `configs/BloodDraw/` and `configs/BloodAnalysis/`: model configs
+- `configs/BloodDraw/`, `configs/BloodAnalysis/`, and `configs/Splint/`: model configs
 - `scripts/`: extraction, training, and evaluation scripts
 - `notebooks/`: annotation-to-target conversion notebooks
 - `src/rekognition_online_action_detection/`: core model and pipeline code
@@ -36,6 +36,30 @@ Original benchmark configs are still present:
 3. Extract features for training/eval:
    - BloodDraw: `scripts/extract_blooddraw_dinov3_videomaev2_features.sh`
    - BloodAnalysis: `scripts/extract_bloodanalysis_dinov3_videomaev2_features.sh`
+
+
+## Splint Data Preparation
+
+Splint support is single-label by default. For overlapping annotations, the conversion scripts choose the active event whose full annotated duration is longest.
+
+```bash
+# Build single-label targets and data_info entry for collect 04/05
+python scripts/prepare_splint_cmert_multicollect_data.py \
+  --collect mayo-collect-04=/path/to/Splint-mayo-collect-04 \
+  --collect mayo-collect-05=/path/to/Splint-mayo-collect-05 \
+  --target-fps 4 \
+  --overwrite-existing-targets
+
+# Extract DINOv3 + VideoMAEv2 features for a collect
+VIDEO_ROOT=/path/to/Splint-mayo-collect-04 \
+COLLECT_FILTER=mayo-collect-04 \
+bash scripts/extract_splint_dinov3_videomaev2_features.sh
+```
+
+Training/evaluation launchers are available as:
+- `scripts/train_splint_cmert_singlelabel_local.sh`
+- `scripts/eval_splint_cmert_singlelabel_repo_aligned_local.sh`
+- `scripts/select_splint_best_checkpoint_by_complete_accuracy_start_local.sh`
 
 ## Training
 

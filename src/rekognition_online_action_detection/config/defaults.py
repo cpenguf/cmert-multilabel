@@ -92,6 +92,7 @@ _C.DATA.IGNORE_INDEX = None
 _C.DATA.METRICS = None
 _C.DATA.FPS = None
 _C.DATA.TRAIN_SESSION_SET = None
+_C.DATA.VAL_SESSION_SET = None
 _C.DATA.TEST_SESSION_SET = None
 _C.DATA.EK_EXT_PATH = 'external/rulstm/RULSTM/data/ek55/'
 _C.DATA.CLIP_MIXUP_RATE = 0.
@@ -158,11 +159,22 @@ _C.SOLVER.SCHEDULER.WARMUP_METHOD = 'linear'
 # ---------------------------------------------------------------------------- #
 _C.SOLVER.PHASES = ['train', 'test']
 _C.SOLVER.SAVE_EVERY = 1
+_C.SOLVER.SAVE_START_EPOCH = 8
+_C.SOLVER.GRAD_CLIP_MAX_NORM = 0.0  # 0.0 disables gradient clipping
 _C.SOLVER.SAVE_BEST_ONLY = False
 _C.SOLVER.BEST_METRIC = 'auto'
 _C.SOLVER.BEST_MODE = 'auto'
 _C.SOLVER.BEST_START_EPOCH = 1
 _C.SOLVER.BEST_FILENAME = 'best.pth'
+
+# Boundary-weighted loss upweights frames near GT starts/transitions while
+# keeping the original classification objective unchanged.
+_C.SOLVER.BOUNDARY_LOSS = CN()
+_C.SOLVER.BOUNDARY_LOSS.ENABLED = False
+_C.SOLVER.BOUNDARY_LOSS.START_WINDOW_SEC = 1.0
+_C.SOLVER.BOUNDARY_LOSS.START_WEIGHT = 4.0
+_C.SOLVER.BOUNDARY_LOSS.TRANSITION_WEIGHT = 2.0
+_C.SOLVER.BOUNDARY_LOSS.APPLY_TO_FUTURE = False
 
 # ---------------------------------------------------------------------------- #
 # Output

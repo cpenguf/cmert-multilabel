@@ -33,3 +33,11 @@ data/BloodAnalysis/
 # Misc temp files
 *.tmp
 *.log
+
+# Splint generated artifacts
+/data/Splint/features/
+/data/Splint/target_perframe*/
+/data/Splint/session_index.csv
+/data/Splint/prepare_summary.json
+/data/Splint/reports/
+/data/Splint/video_url_to_path*.json

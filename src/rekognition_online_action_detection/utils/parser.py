@@ -52,6 +52,7 @@ def assert_and_infer_cfg(cfg, args):
     cfg.DATA.METRICS = data_info['metrics'] if cfg.DATA.METRICS is None else cfg.DATA.METRICS
     cfg.DATA.FPS = data_info['fps'] if cfg.DATA.FPS is None else cfg.DATA.FPS
     cfg.DATA.TRAIN_SESSION_SET = data_info['train_session_set'] if cfg.DATA.TRAIN_SESSION_SET is None else cfg.DATA.TRAIN_SESSION_SET
+    cfg.DATA.VAL_SESSION_SET = data_info.get('val_session_set', data_info['test_session_set']) if cfg.DATA.VAL_SESSION_SET is None else cfg.DATA.VAL_SESSION_SET
     cfg.DATA.TEST_SESSION_SET = data_info['test_session_set'] if cfg.DATA.TEST_SESSION_SET is None else cfg.DATA.TEST_SESSION_SET
 
     # Ignore two mis-labeled videos
@@ -64,17 +65,19 @@ def assert_and_infer_cfg(cfg, args):
     if cfg.INPUT.MODALITY == 'twostream':
         cfg.INPUT.MODALITY = 'visual+motion'
 
-    # Multi-label training must use BCE on multi-hot targets.
+    # Multi-label training must use a binary loss on multi-hot targets.
+    _VALID_MULTILABEL_LOSSES = {'BCE', 'FOCALBCE', 'ASL'}
     if cfg.MODEL.MULTI_LABEL:
         if not cfg.MODEL.CRITERIONS or len(cfg.MODEL.CRITERIONS[0]) == 0:
             raise ValueError(
                 'MODEL.MULTI_LABEL=True requires MODEL.CRITERIONS to be set, '
-                "with first criterion as ['BCE', {...}]"
+                f"with first criterion as one of {sorted(_VALID_MULTILABEL_LOSSES)}"
             )
         first_criterion = str(cfg.MODEL.CRITERIONS[0][0]).upper()
-        if first_criterion != 'BCE':
+        if first_criterion not in _VALID_MULTILABEL_LOSSES:
             raise ValueError(
-                'MODEL.MULTI_LABEL=True requires BCE loss. '
+                f'MODEL.MULTI_LABEL=True requires a binary loss '
+                f'(one of {sorted(_VALID_MULTILABEL_LOSSES)}). '
                 f"Got first criterion: {cfg.MODEL.CRITERIONS[0][0]}"
             )
 

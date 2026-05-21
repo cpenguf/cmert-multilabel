@@ -75,6 +75,7 @@ def _train_feature_suffixes(cfg) -> list:
 @registry.register('CrossTask')
 @registry.register('BloodDraw')
 @registry.register('BloodAnalysis')
+@registry.register('Splint')
 class CMeRTBatchDataLayer(data.Dataset):
     # work feature, (det,ant_target, fut_target) where fut_target is from work_start
     def __init__(self, cfg, phase='train'):
@@ -125,7 +126,8 @@ class CMeRTBatchDataLayer(data.Dataset):
         if (self.data_name.startswith('THUMOS')
                 or self.data_name.startswith('CrossTask')
                 or self.data_name.startswith('BloodDraw')
-                or self.data_name.startswith('BloodAnalysis')):
+                or self.data_name.startswith('BloodAnalysis')
+                or self.data_name.startswith('Splint')):
             for session in self.sessions:
                 target = np.load(osp.join(self.data_root, self.target_perframe, session + '.npy'))
                 seed = np.random.randint(self.work_memory_length) if self.training else 0
@@ -273,6 +275,7 @@ class CMeRTBatchDataLayer(data.Dataset):
 @registry.register('StreamInferenceCrossTask')
 @registry.register('StreamInferenceBloodDraw')
 @registry.register('StreamInferenceBloodAnalysis')
+@registry.register('StreamInferenceSplint')
 class CMeRTStreamInferenceDataLayer(data.Dataset):
     # work feature, det_target, work_index
 
