@@ -1,0 +1,222 @@
+{
+  "root_step": "root",
+  "objects": {},
+  "steps": {
+    "root": {
+      "sid": "root",
+      "step_type": "Intubation procedure",
+      "title": "Intubation procedure",
+      "tts_desc": "",
+      "desc": "",
+      "action": "",
+      "used_objects": [],
+      "input_objects": [],
+      "output_objects": [],
+      "path_from_root": [],
+      "preconditions": [],
+      "postconditions": [],
+      "duringconditions": [],
+      "indicator_preconditions": [],
+      "indicator_postconditions": [],
+      "sub_step_order": [
+        "preparation_equipment_check",
+        "patient_positioning",
+        "preoxygenation",
+        "laryngoscope_insertion_visualization",
+        "endotracheal_tube_passage",
+        "bougie_passage",
+        "bougie_reversal",
+        "endotracheal_tube_reversal",
+        "stylet_removal",
+        "stylet_reinsertion",
+        "cuff_inflation",
+        "cuff_deflation",
+        "confirmation_etco2_capnography"
+      ],
+      "sub_step_partial_order": [],
+      "temporal_properties": []
+    },
+    "preparation_equipment_check": {
+      "sid": "preparation_equipment_check",
+      "step_type": "PREPARATION & EQUIPMENT CHECK",
+      "title": "PREPARATION & EQUIPMENT CHECK",
+      "tts_desc": "PREPARATION & EQUIPMENT CHECK",
+      "desc": "PREPARATION & EQUIPMENT CHECK",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "patient_positioning": {
+      "sid": "patient_positioning",
+      "step_type": "PATIENT POSITIONING",
+      "title": "PATIENT POSITIONING",
+      "tts_desc": "PATIENT POSITIONING",
+      "desc": "PATIENT POSITIONING",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "preoxygenation": {
+      "sid": "preoxygenation",
+      "step_type": "PREOXYGENATION",
+      "title": "PREOXYGENATION",
+      "tts_desc": "PREOXYGENATION",
+      "desc": "PREOXYGENATION",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "laryngoscope_insertion_visualization": {
+      "sid": "laryngoscope_insertion_visualization",
+      "step_type": "LARYNGOSCOPE INSERTION & VISUALIZATION",
+      "title": "LARYNGOSCOPE INSERTION & VISUALIZATION",
+      "tts_desc": "LARYNGOSCOPE INSERTION & VISUALIZATION",
+      "desc": "LARYNGOSCOPE INSERTION & VISUALIZATION",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "endotracheal_tube_passage": {
+      "sid": "endotracheal_tube_passage",
+      "step_type": "ENDOTRACHEAL TUBE PASSAGE",
+      "title": "ENDOTRACHEAL TUBE PASSAGE",
+      "tts_desc": "ENDOTRACHEAL TUBE PASSAGE",
+      "desc": "ENDOTRACHEAL TUBE PASSAGE",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "bougie_passage": {
+      "sid": "bougie_passage",
+      "step_type": "BOUGIE PASSAGE",
+      "title": "BOUGIE PASSAGE",
+      "tts_desc": "BOUGIE PASSAGE",
+      "desc": "BOUGIE PASSAGE",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "bougie_reversal": {
+      "sid": "bougie_reversal",
+      "step_type": "BOUGIE REVERSAL",
+      "title": "BOUGIE REVERSAL",
+      "tts_desc": "BOUGIE REVERSAL",
+      "desc": "BOUGIE REVERSAL",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "endotracheal_tube_reversal": {
+      "sid": "endotracheal_tube_reversal",
+      "step_type": "ENDOTRACHEAL TUBE REVERSAL",
+      "title": "ENDOTRACHEAL TUBE REVERSAL",
+      "tts_desc": "ENDOTRACHEAL TUBE REVERSAL",
+      "desc": "ENDOTRACHEAL TUBE REVERSAL",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "stylet_removal": {
+      "sid": "stylet_removal",
+      "step_type": "STYLET REMOVAL",
+      "title": "STYLET REMOVAL",
+      "tts_desc": "STYLET REMOVAL",
+      "desc": "STYLET REMOVAL",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "stylet_reinsertion": {
+      "sid": "stylet_reinsertion",
+      "step_type": "STYLET REINSERTION",
+      "title": "STYLET REINSERTION",
+      "tts_desc": "STYLET REINSERTION",
+      "desc": "STYLET REINSERTION",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "cuff_inflation": {
+      "sid": "cuff_inflation",
+      "step_type": "CUFF INFLATION",
+      "title": "CUFF INFLATION",
+      "tts_desc": "CUFF INFLATION",
+      "desc": "CUFF INFLATION",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "cuff_deflation": {
+      "sid": "cuff_deflation",
+      "step_type": "CUFF DEFLATION",
+      "title": "CUFF DEFLATION",
+      "tts_desc": "CUFF DEFLATION",
+      "desc": "CUFF DEFLATION",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    },
+    "confirmation_etco2_capnography": {
+      "sid": "confirmation_etco2_capnography",
+      "step_type": "CONFIRMATION (ETCO2 CAPNOGRAPHY)",
+      "title": "CONFIRMATION (ETCO2 CAPNOGRAPHY)",
+      "tts_desc": "CONFIRMATION (ETCO2 CAPNOGRAPHY)",
+      "desc": "CONFIRMATION (ETCO2 CAPNOGRAPHY)",
+      "action": "",
+      "required": true,
+      "path_from_root": [
+        "root"
+      ],
+      "preconditions": [],
+      "postconditions": []
+    }
+  }
+}
